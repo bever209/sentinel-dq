@@ -2,15 +2,16 @@
 
 **An agentic data-quality auditor. Point it at any database. It profiles the data, proposes SQL validation rules, and uses Gemini agents (Google ADK) to write and test the business-logic rules that profiling alone can't find.**
 
-Most data-quality tools need someone to hand-write every check. Sentinel splits the work:
+Most data-quality tools need someone to hand-write every check. Sentinel uses three layers, each catching what the one before can't:
 
 1. **Profiler + heuristics (deterministic):** column statistics produce rules for nulls, unique keys, non-negative values, formats, allowed values, foreign keys, future dates and extreme outliers.
-2. **Rule-author agent (Gemini via Google ADK):** explores the tables, forms hypotheses about *business logic* (arithmetic identities, time ordering, cross-table consistency, impossible relationships), and writes each one as SQL. It tests every rule against the data before saving it.
-3. **Rule-reviewer agent:** re-reads the saved rules and drops any that are redundant or likely to flag legitimate rows.
-4. **Runner + report:** runs everything, scores each table, and writes a Markdown report. Gemini can add an executive summary.
+2. **Constraint discovery (deterministic):** searches the data for invariants that span columns and tables: `a ≤ b` orderings, arithmetic identities (`total = quantity × unit_price`, and integer-weighted linear formulas found by least squares), child events that can't precede their parent, attributes copied from a parent row, and two foreign keys that must differ.
+3. **Rule-author agent (Gemini via Google ADK):** explores the tables and writes the rules that depend on what values *mean*, such as what each order status implies about shipping and refunds. It tests every rule against the data before saving it.
+4. **Rule-reviewer agent:** re-reads the saved rules and drops any that are redundant or likely to flag legitimate rows.
+5. **Runner + report:** runs everything, scores each table, and writes a Markdown report. Gemini can add an executive summary.
 
 ```
-sentinel_pipeline (ADK SequentialAgent)
+profile → heuristics → constraint discovery → sentinel_pipeline (ADK SequentialAgent)
  ├─ rule_author    list_tables · profile_table · sample_rows · run_sql · check_rule · save_rule
  └─ rule_reviewer  list_saved_rules · check_rule · run_sql · drop_rule
 ```
@@ -19,37 +20,31 @@ sentinel_pipeline (ADK SequentialAgent)
 
 ## Results
 
-### Demo: campus marketplace with 168 planted issues
+### Demo: campus marketplace with 204 planted issues
 
-`sentinel demo` builds a three-table marketplace (users, listings, orders) modeled on a student trading app, with 12 planted rows for each of 14 issue types. The ground truth is stored in a hidden `_truth` table, so every rule set can be scored exactly.
+`sentinel demo` builds a three-table marketplace (users, listings, orders) modeled on a student trading app, with 12 planted rows for each of 17 issue types in three kinds. The ground truth is stored in a hidden `_truth` table, so every rule set can be scored exactly.
 
-| Rule set | Rules | Recall | Profile-level issues | Business-logic issues | False-positive rows |
-| --- | --- | --- | --- | --- | --- |
-| Heuristics only | 31 | 50% | **100%** (84/84) | 0% (0/84) | 0 |
-| Heuristics + hand-written reference rules | 38 | 100% | 100% | 100% | 0 |
-| Heuristics + Gemini agents | run `sentinel evaluate --agent` | | | | |
+| Rule set | Rules | Recall | Single-column (84) | Cross-column/table (84) | Conditional (36) | False-positive rows |
+| --- | --- | --- | --- | --- | --- | --- |
+| Heuristics only | 31 | 41% | **100%** | 0% | 0% | 0 |
+| + constraint discovery | 44 | 82% | 100% | **100%** | 0% | 0 |
+| + hand-written reference rules | 41 | 100% | 100% | 100% | 100% | 0 |
+| + Gemini agents | run `sentinel evaluate --agent` | | | | | |
 
-The heuristics catch every single-column problem (missing and malformed emails, duplicate orders, negative prices, orphan buyers, invalid statuses, future dates) with zero false positives. They catch **none** of the business-logic problems:
+- **Single-column issues:** missing and malformed emails, duplicate orders, negative prices, orphan buyers, invalid statuses, future dates.
+- **Cross-column/table issues** (all found by discovery, none by heuristics): `total ≠ quantity × unit_price`, shipped before ordered, refund > total, buyer = seller, order seller ≠ listing seller, order before the listing existed, order before the buyer signed up.
+- **Conditional issues** (the agents' job): a cancelled order with a ship date, a refund on an order not marked refunded, a completed order that never shipped. These depend on what a status *means*, which pattern search can't express.
 
-| Business-logic issue | Why profiling misses it |
-| --- | --- |
-| `total ≠ quantity × unit_price` | Each column looks normal on its own |
-| shipped before ordered | Needs two columns compared |
-| refund larger than the order total | Needs two columns compared |
-| buyer = seller (self-purchase) | Needs two columns compared |
-| order's seller ≠ listing's seller | Needs a join to another table |
-| order placed before the listing existed | Needs a join plus time ordering |
-| buyer ordered before signing up | Needs a join plus time ordering |
-
-That gap is the agents' job. The hand-written reference set ([`examples/marketplace_business_rules.yaml`](examples/marketplace_business_rules.yaml)) shows the ceiling, and `sentinel evaluate --agent` measures how close the agents get on their own.
+Discovery reached 100% cross-column recall with 0 false positives on **5 freshly generated datasets (seeds 1–5)**, not just the default one.
 
 ### Real data: NBA box scores (zero configuration)
 
 Run on 104,640 real NBA player box scores and 4,920 games (exported from [Courtside AI](https://github.com/bever209/courtside-ai)), with no setup, Sentinel:
 
 - inferred the primary key of `games` and found the foreign key `box_scores.game_id → games.game_id` on its own;
-- proposed 45 rules (non-negative stats, outlier bounds, non-null keys, no future dates), and correctly skipped the non-negative rule for `plus_minus`, a signed stat;
-- raised **0 false positives** across 109,560 rows of already-validated data.
+- proposed 45 heuristic rules, correctly skipping the non-negative rule for `plus_minus`, a signed stat;
+- **rediscovered basketball's scoring rules from the data alone:** `pts = 2*fgm + fg3m + ftm`, `reb = oreb + dreb`, `fgm ≤ fga`, `fg3m ≤ fg3a`, `ftm ≤ fta`, `fg3m ≤ fgm`. These are the same checks hand-written in Courtside's StatGuard;
+- raised **0 false positives** across 109,560 rows, in under 2 seconds.
 
 ## Quick start
 
@@ -106,16 +101,17 @@ sentinel/
   source.py      open .duckdb / CSV / Parquet as DuckDB
   profile.py     SQL column profiling, primary-key inference
   heuristics.py  rule proposals from profiles
+  discovery.py   cross-column / cross-table constraint discovery
   guard.py       read-only SQL guard (sqlglot)
   rules.py       Rule model, tester, runner, quality score, YAML I/O
   agent.py       ADK rule_author → rule_reviewer pipeline and its tools
   evaluate.py    recall / false positives against planted ground truth
   report.py      Markdown report (+ Gemini executive summary)
-  demo_data.py   campus marketplace generator with 14 planted issue types
+  demo_data.py   campus marketplace generator with 17 planted issue types
   cli.py         `sentinel` command
 agents/sentinel_agent/   `adk web` entry point
 examples/                hand-written reference business rules
-tests/                   25 tests (no network or API key needed)
+tests/                   28 tests (no network or API key needed)
 ```
 
 ## Testing
@@ -124,7 +120,7 @@ tests/                   25 tests (no network or API key needed)
 pytest -q
 ```
 
-The tests cover the SQL guard, primary- and foreign-key inference, full profile-level recall with zero false positives, full recall with the reference rules, the rule tester (rejecting unsafe SQL, rules missing the primary key, and over-strict rules), the agent tools (save, test, drop, no shadowing of heuristic rules, hidden tables blocked), the agent pipeline structure, and CSV loading.
+The tests cover the SQL guard, constraint discovery (rediscovering basketball identities and finding nothing in independent random columns), primary- and foreign-key inference, full profile-level recall with zero false positives, full recall with the reference rules, the rule tester (rejecting unsafe SQL, rules missing the primary key, and over-strict rules), the agent tools (save, test, drop, no shadowing of heuristic rules, hidden tables blocked), the agent pipeline structure, and CSV loading.
 
 ## Next steps
 

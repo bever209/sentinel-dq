@@ -30,6 +30,7 @@ def score(con: duckdb.DuckDBPyConnection, rule_set: list[R.Rule], profiles: dict
         "recall": by_issue["caught"].sum() / by_issue["planted"].sum(),
         "recall_profile": by_issue.query("kind == 'profile'")["caught"].sum() / by_issue.query("kind == 'profile'")["planted"].sum(),
         "recall_business": by_issue.query("kind == 'business'")["caught"].sum() / by_issue.query("kind == 'business'")["planted"].sum(),
+        "recall_semantic": by_issue.query("kind == 'semantic'")["caught"].sum() / max(1, by_issue.query("kind == 'semantic'")["planted"].sum()),
         "false_positive_rows": false_pos,
         "rules": len(rule_set),
         "rule_errors": [r.rule.name for r in results if r.error],

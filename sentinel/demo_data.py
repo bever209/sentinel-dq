@@ -6,8 +6,9 @@ a rule set catches. Issues come in two kinds:
 
   profile-level   visible from one column's statistics (nulls, duplicates, ranges, formats)
   business-logic  only visible by relating columns or tables (totals, time order, self-trades)
+  semantic        conditional rules that depend on what a value means (status vs other fields)
 
-The second kind is what the Gemini rule-author agent is for.
+Constraint discovery handles the first two kinds; the third is what the Gemini agents are for.
 """
 
 from __future__ import annotations
@@ -38,6 +39,10 @@ ISSUES = {
     "seller_mismatch": ("orders", "business", "order seller_id differs from the listing's seller"),
     "order_before_listing": ("orders", "business", "order placed before the listing was created"),
     "order_before_signup": ("orders", "business", "buyer ordered before creating an account"),
+    # conditional rules that depend on what a status MEANS: beyond pattern-based discovery
+    "cancelled_but_shipped": ("orders", "semantic", "a cancelled order has a ship date"),
+    "refund_without_refund_status": ("orders", "semantic", "money refunded on an order not marked refunded"),
+    "completed_without_shipping": ("orders", "semantic", "a completed order was never shipped"),
 }
 
 PK = {"users": "user_id", "listings": "listing_id", "orders": "order_id"}
@@ -146,6 +151,16 @@ def generate(n_users: int = 800, n_listings: int = 1500, n_orders: int = 3000,
         lcreated = lcreated_map[orders.loc[i, "listing_id"]]
         orders.loc[i, "ordered_at"] = lcreated + (signup - lcreated) / 2
         truth.append(("order_before_signup", "orders", int(orders.loc[i, "order_id"])))
+
+        i = pick("orders", orders, lambda d: (d.status == "cancelled") & (d.ordered_at < today - dt.timedelta(days=3)))
+        orders.loc[i, "shipped_at"] = orders.loc[i, "ordered_at"] + dt.timedelta(hours=float(rng.uniform(5, 48)))
+        truth.append(("cancelled_but_shipped", "orders", int(orders.loc[i, "order_id"])))
+        i = pick("orders", orders, lambda d: d.status == "completed")
+        orders.loc[i, "refund_amount"] = round(orders.loc[i, "total"] * rng.uniform(0.2, 0.9), 2)
+        truth.append(("refund_without_refund_status", "orders", int(orders.loc[i, "order_id"])))
+        i = pick("orders", orders, lambda d: d.status == "completed")
+        orders.loc[i, "shipped_at"] = None
+        truth.append(("completed_without_shipping", "orders", int(orders.loc[i, "order_id"])))
 
     # duplicates last (they copy a clean row)
     for _ in range(per_issue):

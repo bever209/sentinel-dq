@@ -1,4 +1,4 @@
-generated_at: '2026-11-28T14:46:54'
+generated_at: '2026-11-28T17:45:31'
 rules:
 - name: listings_listing_id_unique
   table: listings
@@ -146,11 +146,11 @@ rules:
   rationale: negative in only 0.00% of rows
 - name: orders_total_extreme
   table: orders
-  sql: SELECT "order_id", "total" FROM "orders" WHERE "total" > 6127.54
+  sql: SELECT "order_id", "total" FROM "orders" WHERE "total" > 6210.56
   description: total is not more than 20x its 99th percentile
   severity: warn
   source: heuristic
-  rationale: p99 = 306.4
+  rationale: p99 = 310.5
 - name: orders_status_accepted_values
   table: orders
   sql: SELECT "order_id", "status" FROM "orders" WHERE "status" IS NOT NULL AND "status" NOT IN ('cancelled', 'completed',
@@ -182,11 +182,11 @@ rules:
   rationale: negative in only 0.00% of rows
 - name: orders_refund_amount_extreme
   table: orders
-  sql: SELECT "order_id", "refund_amount" FROM "orders" WHERE "refund_amount" > 1000.2
+  sql: SELECT "order_id", "refund_amount" FROM "orders" WHERE "refund_amount" > 1081.66
   description: refund_amount is not more than 20x its 99th percentile
   severity: warn
   source: heuristic
-  rationale: p99 = 50.01
+  rationale: p99 = 54.08
 - name: users_user_id_unique
   table: users
   sql: SELECT "user_id", count(*) AS n FROM "users" GROUP BY 1 HAVING count(*) > 1
@@ -222,3 +222,103 @@ rules:
   severity: error
   source: heuristic
   rationale: timestamp column
+- name: orders_unit_price_le_total
+  table: orders
+  sql: SELECT "order_id", "unit_price", "total" FROM "orders" WHERE "unit_price" > "total" + 1e-9
+  description: unit_price <= total
+  severity: error
+  source: discovered
+  rationale: holds for 99.90% of 3,012 rows
+- name: orders_refund_amount_le_total
+  table: orders
+  sql: SELECT "order_id", "refund_amount", "total" FROM "orders" WHERE "refund_amount" > "total" + 1e-9
+  description: refund_amount <= total
+  severity: error
+  source: discovered
+  rationale: holds for 99.60% of 3,012 rows
+- name: orders_ordered_at_le_shipped_at
+  table: orders
+  sql: SELECT "order_id", "ordered_at", "shipped_at" FROM "orders" WHERE "ordered_at" > "shipped_at"
+  description: ordered_at <= shipped_at
+  severity: error
+  source: discovered
+  rationale: holds for 99.49% of 2,373 rows
+- name: orders_total_eq_quantity_times_unit_price
+  table: orders
+  sql: SELECT "order_id", "quantity", "unit_price", "total" FROM "orders" WHERE abs("total" - ("quantity" * "unit_price"))
+    > 0.01
+  description: total = quantity * unit_price
+  severity: error
+  source: discovered
+  rationale: holds for 99.60% of sampled rows
+- name: orders_buyer_id_ne_seller_id
+  table: orders
+  sql: SELECT "order_id", "buyer_id", "seller_id" FROM "orders" WHERE "buyer_id" = "seller_id"
+  description: buyer_id and seller_id are different users
+  severity: error
+  source: discovered
+  rationale: different in 99.60% of 3,012 rows
+- name: listings_created_at_after_users_created_at_via_seller_id
+  table: listings
+  sql: SELECT c."listing_id", c."created_at", p."created_at" AS users_created_at FROM "listings" c JOIN "users"
+    p ON c."seller_id" = p."user_id" WHERE c."created_at" < p."created_at"
+  description: listings.created_at is not before users.created_at (via seller_id)
+  severity: error
+  source: discovered
+  rationale: holds for 100.00% of 1,500 joined rows
+- name: orders_ordered_at_after_listings_created_at_via_listing_id
+  table: orders
+  sql: SELECT c."order_id", c."ordered_at", p."created_at" AS listings_created_at FROM "orders" c JOIN "listings"
+    p ON c."listing_id" = p."listing_id" WHERE c."ordered_at" < p."created_at"
+  description: orders.ordered_at is not before listings.created_at (via listing_id)
+  severity: error
+  source: discovered
+  rationale: holds for 99.60% of 3,012 joined rows
+- name: orders_shipped_at_after_listings_created_at_via_listing_id
+  table: orders
+  sql: SELECT c."order_id", c."shipped_at", p."created_at" AS listings_created_at FROM "orders" c JOIN "listings"
+    p ON c."listing_id" = p."listing_id" WHERE c."shipped_at" < p."created_at"
+  description: orders.shipped_at is not before listings.created_at (via listing_id)
+  severity: error
+  source: discovered
+  rationale: holds for 99.87% of 2,373 joined rows
+- name: orders_seller_id_matches_listings_via_listing_id
+  table: orders
+  sql: SELECT c."order_id", c."seller_id", p."seller_id" AS listings_seller_id FROM "orders" c JOIN "listings" p
+    ON c."listing_id" = p."listing_id" WHERE c."seller_id" <> p."seller_id"
+  description: orders.seller_id equals listings.seller_id (via listing_id)
+  severity: error
+  source: discovered
+  rationale: matches in 99.60% of 3,012 joined rows
+- name: orders_ordered_at_after_users_created_at_via_buyer_id
+  table: orders
+  sql: SELECT c."order_id", c."ordered_at", p."created_at" AS users_created_at FROM "orders" c JOIN "users" p ON
+    c."buyer_id" = p."user_id" WHERE c."ordered_at" < p."created_at"
+  description: orders.ordered_at is not before users.created_at (via buyer_id)
+  severity: error
+  source: discovered
+  rationale: holds for 99.57% of 3,000 joined rows
+- name: orders_shipped_at_after_users_created_at_via_buyer_id
+  table: orders
+  sql: SELECT c."order_id", c."shipped_at", p."created_at" AS users_created_at FROM "orders" c JOIN "users" p ON
+    c."buyer_id" = p."user_id" WHERE c."shipped_at" < p."created_at"
+  description: orders.shipped_at is not before users.created_at (via buyer_id)
+  severity: error
+  source: discovered
+  rationale: holds for 99.96% of 2,362 joined rows
+- name: orders_ordered_at_after_users_created_at_via_seller_id
+  table: orders
+  sql: SELECT c."order_id", c."ordered_at", p."created_at" AS users_created_at FROM "orders" c JOIN "users" p ON
+    c."seller_id" = p."user_id" WHERE c."ordered_at" < p."created_at"
+  description: orders.ordered_at is not before users.created_at (via seller_id)
+  severity: error
+  source: discovered
+  rationale: holds for 99.97% of 3,012 joined rows
+- name: orders_shipped_at_after_users_created_at_via_seller_id
+  table: orders
+  sql: SELECT c."order_id", c."shipped_at", p."created_at" AS users_created_at FROM "orders" c JOIN "users" p ON
+    c."seller_id" = p."user_id" WHERE c."shipped_at" < p."created_at"
+  description: orders.shipped_at is not before users.created_at (via seller_id)
+  severity: error
+  source: discovered
+  rationale: holds for 100.00% of 2,373 joined rows
