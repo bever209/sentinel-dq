@@ -64,6 +64,11 @@ class TableProfile:
         return d
 
 
+def key_columns(pk: str | None) -> list[str]:
+    """A primary key is one column name, or several joined with '+' (composite key)."""
+    return pk.split("+") if pk else []
+
+
 def _q(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
@@ -96,8 +101,25 @@ def profile_table(con: duckdb.DuckDBPyConnection, table: str, top_k: int = 8) ->
             ).fetchall()
         profiles.append(p)
     tp = TableProfile(table, rows, profiles)
-    tp.primary_key = guess_primary_key(tp)
+    tp.primary_key = guess_primary_key(tp) or guess_composite_key(con, tp)
     return tp
+
+
+def guess_composite_key(con: duckdb.DuckDBPyConnection, tp: TableProfile) -> str | None:
+    """Two non-null columns that are unique together, e.g. (game_id, player_id) in a box score.
+
+    Tries *_id columns first, then other low-null text/integer columns; returns 'a+b'.
+    """
+    ids = [c.name for c in tp.columns if c.null_rate == 0 and (c.name.endswith("_id") or c.name == "id")]
+    others = [c.name for c in tp.columns if c.null_rate == 0 and c.name not in ids
+              and (c.is_text or c.dtype.upper().startswith(("INT", "BIGINT"))) and c.distinct_ratio < 0.98]
+    for group in (ids, ids + others):
+        for i, a in enumerate(group):
+            for b in group[i + 1:]:
+                n = con.execute(f"SELECT count(*) FROM (SELECT DISTINCT {_q(a)}, {_q(b)} FROM {_q(tp.name)})").fetchone()[0]
+                if n == tp.rows and tp.rows > 0:
+                    return f"{a}+{b}"
+    return None
 
 
 def guess_primary_key(tp: TableProfile) -> str | None:

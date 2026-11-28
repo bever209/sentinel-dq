@@ -10,13 +10,36 @@ import re
 
 import duckdb
 
-from sentinel.profile import EMAIL_RE, TableProfile, _q
+from sentinel.profile import EMAIL_RE, TableProfile, _q, key_columns
 from sentinel.rules import Rule
 
-NOT_NULL_MAX_RATE = 0.02     # a column that is almost never null should never be null
-MOSTLY_RATE = 0.98           # "almost all rows" for nonneg / format / FK inference
-ACCEPTED_MIN_SHARE = 0.005   # values rarer than 0.5% in a low-cardinality column look like typos
+NOT_NULL_MAX_RATE = 0.05     # a column that is almost never null should never be null
+MOSTLY_RATE = 0.95           # "almost all rows" for nonneg / format / FK inference
+ACCEPTED_GAP = 4.0           # in a low-cardinality column, values 4x rarer than the rarest common value look like typos
 SIGNED_HINT = re.compile(r"(delta|diff|change|margin|balance|net|lat|lon|offset|score|plus_minus)", re.I)
+
+
+def _accepted_values(counts: list[tuple]) -> list:
+    """Split a value histogram (sorted by count, descending) into real values and typos.
+
+    Real values are the head of the distribution; typos are a thin tail. Cut at the LARGEST
+    drop between consecutive counts, and only if that drop is big (>= ACCEPTED_GAP x) and the
+    tail below it is small (<= 1 - MOSTLY_RATE of rows), so a skewed but legitimate value
+    (e.g. 'completed' 4x more common than 'shipped') is never mistaken for a typo. Values
+    that are only a case/whitespace variant of a kept value (COMPLETE vs completed) are typos.
+    """
+    total = sum(n for _, n in counts)
+    keep = [v for v, _ in counts]
+    if len(counts) > 1:
+        ratios = [counts[i - 1][1] / counts[i][1] for i in range(1, len(counts))]
+        cut = max(range(len(ratios)), key=lambda i: ratios[i]) + 1
+        tail = sum(n for _, n in counts[cut:])
+        if ratios[cut - 1] >= ACCEPTED_GAP and tail <= (1 - MOSTLY_RATE) * total:
+            keep = keep[:cut]
+    norm = {}
+    for v in keep:  # keep the most frequent spelling of each case-folded value
+        norm.setdefault(str(v).strip().lower(), v)
+    return list(norm.values())
 
 
 def _family(dtype: str) -> str:
@@ -27,7 +50,7 @@ def _family(dtype: str) -> str:
 
 
 def _select(pk: str | None, *cols: str) -> str:
-    cols = [c for c in dict.fromkeys(((pk,) if pk else ()) + cols) if c]
+    cols = [c for c in dict.fromkeys(tuple(key_columns(pk)) + cols) if c]
     return ", ".join(_q(c) for c in cols) if cols else "*"
 
 
@@ -39,11 +62,14 @@ def propose(con: duckdb.DuckDBPyConnection, profiles: dict[str, TableProfile],
     for t, tp in profiles.items():
         pk, T = tp.primary_key, _q(t)
         if pk:
-            rules.append(Rule(f"{t}_{pk}_unique", t, f"SELECT {_q(pk)}, count(*) AS n FROM {T} GROUP BY 1 HAVING count(*) > 1",
-                              f"{pk} is unique", "error", rationale="primary key"))
+            keys = ", ".join(_q(k) for k in key_columns(pk))
+            label = " + ".join(key_columns(pk))
+            rules.append(Rule(f"{t}_{pk.replace('+', '_')}_unique", t,
+                              f"SELECT {keys}, count(*) AS n FROM {T} GROUP BY ALL HAVING count(*) > 1",
+                              f"{label} is unique", "error", rationale="primary key" if "+" not in pk else "composite primary key"))
         for c in tp.columns:
             C = _q(c.name)
-            if c.null_rate <= NOT_NULL_MAX_RATE and (c.nulls > 0 or c.name == pk or c.name.endswith("_id")):
+            if c.null_rate <= NOT_NULL_MAX_RATE and (c.nulls > 0 or c.name in key_columns(pk) or c.name.endswith("_id")):
                 rules.append(Rule(f"{t}_{c.name}_not_null", t, f"SELECT {_select(pk, c.name)} FROM {T} WHERE {C} IS NULL",
                                   f"{c.name} is never null", "error",
                                   rationale=f"null in only {c.null_rate:.2%} of rows"))
@@ -52,7 +78,7 @@ def propose(con: duckdb.DuckDBPyConnection, profiles: dict[str, TableProfile],
                 rules.append(Rule(f"{t}_{c.name}_non_negative", t, f"SELECT {_select(pk, c.name)} FROM {T} WHERE {C} < 0",
                                   f"{c.name} is never negative", "error",
                                   rationale=f"negative in only {c.negative_rate:.2%} of rows"))
-            if c.is_numeric and c.p99 and c.p99 > 0 and c.name != pk and not c.name.endswith("_id"):
+            if c.is_numeric and c.p99 and c.p99 > 0 and c.name not in key_columns(pk) and not c.name.endswith("_id"):
                 rules.append(Rule(f"{t}_{c.name}_extreme", t, f"SELECT {_select(pk, c.name)} FROM {T} WHERE {C} > {20 * c.p99:.6g}",
                                   f"{c.name} is not more than 20x its 99th percentile", "warn",
                                   rationale=f"p99 = {c.p99:.4g}"))
@@ -62,24 +88,24 @@ def propose(con: duckdb.DuckDBPyConnection, profiles: dict[str, TableProfile],
                                   f"{c.name} is a valid email address", "error",
                                   rationale=f"{c.email_like_rate:.1%} of values look like emails"))
             if c.is_text and 1 < c.distinct <= 20 and c.distinct_ratio < 0.05:
-                counts = con.execute(f"SELECT {C}, count(*) FROM {T} WHERE {C} IS NOT NULL GROUP BY 1").fetchall()
-                nonnull = sum(n for _, n in counts)
-                accepted = sorted(v for v, n in counts if n / nonnull >= ACCEPTED_MIN_SHARE)
-                if len(accepted) < len(counts):
-                    vals = ", ".join("'" + str(v).replace("'", "''") + "'" for v in accepted)
+                counts = sorted(con.execute(f"SELECT {C}, count(*) FROM {T} WHERE {C} IS NOT NULL GROUP BY 1").fetchall(),
+                                key=lambda x: -x[1])
+                accepted = _accepted_values(counts)
+                if accepted and len(accepted) < len(counts):
+                    vals = ", ".join("'" + str(v).replace("'", "''") + "'" for v in sorted(accepted))
                     rules.append(Rule(f"{t}_{c.name}_accepted_values", t,
                                       f"SELECT {_select(pk, c.name)} FROM {T} WHERE {C} IS NOT NULL AND {C} NOT IN ({vals})",
-                                      f"{c.name} is one of: {', '.join(map(str, accepted))}", "error",
-                                      rationale="rare values in a low-cardinality column"))
+                                      f"{c.name} is one of: {', '.join(map(str, sorted(accepted)))}", "error",
+                                      rationale="rare values, or case/spacing variants of common ones"))
             if c.is_temporal:
                 rules.append(Rule(f"{t}_{c.name}_not_future", t, f"SELECT {_select(pk, c.name)} FROM {T} WHERE {C} > {now_sql}",
                                   f"{c.name} is not in the future", "error", rationale="timestamp column"))
             # foreign keys: *_id columns whose values (almost) all exist in another table's primary key.
             # Integer id ranges overlap a lot, so prefer a name match, else the smallest containing table.
-            if c.name.endswith("_id") and c.name != pk:
+            if c.name.endswith("_id") and c.name != pk:  # (columns of a composite key can still be FKs)
                 cands = []
                 for t2, pk2 in pks.items():
-                    if t2 == t or not pk2:
+                    if t2 == t or not pk2 or "+" in pk2:
                         continue
                     if _family(profiles[t2].col(pk2).dtype) != _family(c.dtype):
                         continue  # only compare type-compatible keys

@@ -171,7 +171,7 @@ Process:
 1. list_tables, then profile_table and sample_rows for each table. Use run_sql to explore hypotheses,
    e.g. GROUP BY a status column and look at null rates or value ranges of other columns per status.
 2. For each candidate invariant, call check_rule. A rule's SQL returns VIOLATING rows and must select
-   the table's primary key. Handle NULLs explicitly.
+   the table's primary key column(s) (a key like 'game_id+player_id' means both). Handle NULLs explicitly.
 3. If check_rule shows a high violation rate, the rule is probably wrong for this data: refine or drop it.
 4. save_rule only rules you are confident express a real invariant. Aim for 3-10 high-quality rules.
 Finish with a short summary of what you saved."""

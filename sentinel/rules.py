@@ -15,6 +15,7 @@ import pandas as pd
 import yaml
 
 from sentinel import guard
+from sentinel.profile import key_columns
 from sentinel.source import user_tables
 
 MAX_VIOLATION_RATE = 0.2  # a "rule" broken by >20% of rows is probably wrong, not the data
@@ -53,8 +54,9 @@ def test_rule(con: duckdb.DuckDBPyConnection, rule: Rule, pk: str | None,
         df = con.execute(g.sql).df()
     except duckdb.Error as e:
         return RuleTest(False, f"SQL error: {str(e).splitlines()[0]}")
-    if pk and pk not in df.columns:
-        return RuleTest(False, f"rule must return the primary key column '{pk}'")
+    missing = [k for k in key_columns(pk) if k not in df.columns]
+    if missing:
+        return RuleTest(False, f"rule must return the primary key column(s) {', '.join(key_columns(pk))}")
     total = con.execute(f'SELECT count(*) FROM "{rule.table}"').fetchone()[0]
     rate = len(df) / total if total else 0.0
     sample = df.head(5).astype(str).to_dict(orient="records")
@@ -89,13 +91,19 @@ def run(con: duckdb.DuckDBPyConnection, rules: list[Rule]) -> list[RuleResult]:
     return out
 
 
+def _row_keys(df: pd.DataFrame, pk: str | None) -> set:
+    cols = key_columns(pk)
+    if not cols or any(c not in df.columns for c in cols):
+        return set()
+    sub = df.loc[:, ~df.columns.duplicated()][cols].dropna()
+    return set(sub[cols[0]].tolist()) if len(cols) == 1 else set(map(tuple, sub.values.tolist()))
+
+
 def flagged_keys(results: list[RuleResult], pks: dict[str, str | None]) -> set[tuple[str, object]]:
-    """(table, primary key) for every violating row."""
+    """(table, primary key value) for every violating row; composite keys give a tuple."""
     keys = set()
     for r in results:
-        pk = pks.get(r.rule.table)
-        if pk and pk in r.violations.columns:
-            keys |= {(r.rule.table, v) for v in r.violations[pk].dropna().tolist()}
+        keys |= {(r.rule.table, k) for k in _row_keys(r.violations, pks.get(r.rule.table))}
     return keys
 
 
@@ -106,8 +114,8 @@ def quality_score(con: duckdb.DuckDBPyConnection, results: list[RuleResult], pks
         total = con.execute(f'SELECT count(*) FROM "{t}"').fetchone()[0]
         bad = set()
         for r in results:
-            if r.rule.table == t and r.rule.severity == "error" and pk and pk in r.violations.columns:
-                bad |= set(r.violations[pk].dropna().tolist())
+            if r.rule.table == t and r.rule.severity == "error":
+                bad |= _row_keys(r.violations, pk)
         n_rules = sum(r.rule.table == t for r in results)
         rows.append({"table": t, "rows": total, "rules": n_rules, "bad_rows": len(bad),
                      "quality_score": 1 - len(bad) / total if total else 1.0})
