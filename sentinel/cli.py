@@ -10,7 +10,7 @@ from rich.console import Console
 from rich.markdown import Markdown
 from rich.table import Table
 
-from sentinel import demo_data, heuristics, profile, rules as R, source
+from sentinel import demo_data, discovery, heuristics, profile, rules as R, source
 
 app = typer.Typer(help="Sentinel: an agentic data-quality auditor.", no_args_is_help=True)
 console = Console()
@@ -64,11 +64,13 @@ def propose(
     con = source.open_source(db)
     profs = profile.profile_all(con)
     rules = heuristics.propose(con, profs, now_sql=_now(db, as_of))
-    console.print(f"Heuristics proposed [bold]{len(rules)}[/bold] rules.")
+    found = discovery.discover(con, profs, rules)
+    console.print(f"Heuristics proposed [bold]{len(rules)}[/bold] rules; constraint discovery found [bold]{len(found)}[/bold] more.")
+    rules += found
     if agent:
         from sentinel import agent as ag
         with console.status("Gemini agents are exploring the data and writing rules..."):
-            new, summary = ag.author_rules(ag.Workspace(con, profs, rules))
+            new, summary = ag.author_rules(ag.Workspace(con, profs, rules))  # agents see every rule found so far
         console.print(Markdown(summary))
         console.print(f"Agents kept [bold]{len(new)}[/bold] tested rules.")
         rules += new
@@ -115,19 +117,22 @@ def evaluate(
     con = source.open_source(db)
     profs = profile.profile_all(con)
     heur = heuristics.propose(con, profs, now_sql=DEMO_NOW)
+    disc = discovery.discover(con, profs, heur)
     sets = {"heuristics only": heur,
+            "heuristics + constraint discovery": heur + disc,
             "heuristics + hand-written reference": heur + R.load("examples/marketplace_business_rules.yaml")}
     if agent:
         from sentinel import agent as ag
         with console.status("Running Gemini agents..."):
-            new, _ = ag.author_rules(ag.Workspace(con, profs, heur))
-        sets["heuristics + Gemini agents"] = heur + new
+            new, _ = ag.author_rules(ag.Workspace(con, profs, heur + disc))
+        sets["heuristics + discovery + Gemini agents"] = heur + disc + new
         R.save(new, "reports/agent_rules.yaml")
     summary, detail = [], None
     for name, rs in sets.items():
         s = ev.score(con, rs, profs)
         summary.append({"rule set": name, "rules": s["rules"], "recall": s["recall"],
-                        "profile issues": s["recall_profile"], "business issues": s["recall_business"],
+                        "profile": s["recall_profile"], "cross-column": s["recall_business"],
+                        "conditional": s["recall_semantic"],
                         "false-positive rows": s["false_positive_rows"]})
         col = s["by_issue"][["issue", "kind", "planted", "caught"]].rename(columns={"caught": name})
         detail = col if detail is None else detail.merge(col[["issue", name]], on="issue")

@@ -44,3 +44,21 @@ rules:
   source: manual
   description: a buyer orders only after creating an account
   sql: SELECT o.order_id, o.ordered_at, u.created_at FROM orders o JOIN users u ON u.user_id = o.buyer_id WHERE o.ordered_at < u.created_at
+- name: orders_cancelled_not_shipped
+  table: orders
+  severity: error
+  source: manual
+  description: cancelled orders never ship
+  sql: SELECT order_id, status, shipped_at FROM orders WHERE status = 'cancelled' AND shipped_at IS NOT NULL
+- name: orders_refund_only_when_refunded
+  table: orders
+  severity: error
+  source: manual
+  description: only refunded orders carry a refund amount
+  sql: SELECT order_id, status, refund_amount FROM orders WHERE refund_amount > 0 AND status <> 'refunded'
+- name: orders_completed_have_ship_date
+  table: orders
+  severity: error
+  source: manual
+  description: completed orders have a ship date
+  sql: SELECT order_id, status, shipped_at FROM orders WHERE status = 'completed' AND shipped_at IS NULL

@@ -1,7 +1,7 @@
 """Gemini agents that author and review data-quality rules (Google ADK).
 
     sentinel_pipeline  (SequentialAgent)
-      1. rule_author    explores the data, writes cross-column / cross-table rules as SQL,
+      1. rule_author    explores the data, writes conditional / domain rules as SQL,
                         tests each one against the data, saves the ones that hold up
       2. rule_reviewer  re-reads every saved rule, drops ones that are redundant,
                         too strict, or likely to flag legitimate rows
@@ -156,23 +156,24 @@ def drop_rule(name: str, reason: str) -> dict:
 # ----------------------------- agents -----------------------------
 
 AUTHOR_INSTRUCTION = """You are a senior data-quality engineer auditing an unfamiliar database.
-Simple column checks (not null, unique keys, non-negative numbers, formats, allowed values,
-foreign keys, future dates) ALREADY exist; call list_saved_rules to see them. Do NOT repeat them.
+Two kinds of rules ALREADY exist (call list_saved_rules to see them; do NOT repeat them):
+  - single-column checks: not null, unique keys, non-negative, formats, allowed values, foreign keys, future dates
+  - discovered patterns: a <= b orderings, arithmetic identities (c = a * b, linear formulas), child events
+    not before parent events, attributes copied from a parent row, two foreign keys never equal
 
-Your job: find BUSINESS-LOGIC invariants that relate columns or tables, write each as a SQL rule,
-test it, and save the ones that hold. Look for, for example:
-- arithmetic identities between columns (totals, subtotals, quantities, amounts, refunds vs totals)
-- time ordering (an event can't happen before the thing it depends on, within a row or across tables)
-- entity consistency across tables (a value copied from a parent row must match the parent)
-- impossible relationships (a party transacting with itself)
-- status vs field consistency (e.g. fields that must be set or empty for a given status)
+Your job is what pattern search cannot find: rules that depend on what values MEAN. Focus on:
+- conditional rules: when a status/type/category column has a given value, other fields must be set,
+  empty, zero, positive, or within a range (e.g. what each order status implies about shipping or refunds)
+- domain rules a human would state but that don't show up as a simple numeric pattern
+- anything else you are confident is a real invariant and is not already covered
 
 Process:
-1. list_tables, then profile_table and sample_rows for each table. Use run_sql to explore hypotheses.
+1. list_tables, then profile_table and sample_rows for each table. Use run_sql to explore hypotheses,
+   e.g. GROUP BY a status column and look at null rates or value ranges of other columns per status.
 2. For each candidate invariant, call check_rule. A rule's SQL returns VIOLATING rows and must select
-   the table's primary key. Prefer exact comparisons; allow small tolerances for money (e.g. > 0.01).
+   the table's primary key. Handle NULLs explicitly.
 3. If check_rule shows a high violation rate, the rule is probably wrong for this data: refine or drop it.
-4. save_rule only rules you are confident express a real invariant. Aim for 5-12 high-quality rules.
+4. save_rule only rules you are confident express a real invariant. Aim for 3-10 high-quality rules.
 Finish with a short summary of what you saved."""
 
 REVIEWER_INSTRUCTION = """You review data-quality rules written by another agent. Call list_saved_rules.
