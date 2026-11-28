@@ -1,0 +1,98 @@
+"""Deterministic rule proposals from column profiles (no LLM needed).
+
+These catch what one column's statistics reveal. Cross-column and cross-table
+business logic is left to the Gemini rule-author agent (sentinel.agent).
+"""
+
+from __future__ import annotations
+
+import re
+
+import duckdb
+
+from sentinel.profile import EMAIL_RE, TableProfile, _q
+from sentinel.rules import Rule
+
+NOT_NULL_MAX_RATE = 0.02     # a column that is almost never null should never be null
+MOSTLY_RATE = 0.98           # "almost all rows" for nonneg / format / FK inference
+ACCEPTED_MIN_SHARE = 0.005   # values rarer than 0.5% in a low-cardinality column look like typos
+SIGNED_HINT = re.compile(r"(delta|diff|change|margin|balance|net|lat|lon|offset|score|plus_minus)", re.I)
+
+
+def _family(dtype: str) -> str:
+    d = dtype.upper()
+    if d.startswith(("INT", "BIGINT", "SMALLINT", "TINYINT", "HUGEINT", "UBIGINT", "UINTEGER", "DECIMAL", "DOUBLE", "FLOAT")):
+        return "number"
+    return "text" if d.startswith("VARCHAR") else d
+
+
+def _select(pk: str | None, *cols: str) -> str:
+    cols = [c for c in dict.fromkeys(((pk,) if pk else ()) + cols) if c]
+    return ", ".join(_q(c) for c in cols) if cols else "*"
+
+
+def propose(con: duckdb.DuckDBPyConnection, profiles: dict[str, TableProfile],
+            now_sql: str = "current_timestamp") -> list[Rule]:
+    rules: list[Rule] = []
+    pks = {t: p.primary_key for t, p in profiles.items()}
+
+    for t, tp in profiles.items():
+        pk, T = tp.primary_key, _q(t)
+        if pk:
+            rules.append(Rule(f"{t}_{pk}_unique", t, f"SELECT {_q(pk)}, count(*) AS n FROM {T} GROUP BY 1 HAVING count(*) > 1",
+                              f"{pk} is unique", "error", rationale="primary key"))
+        for c in tp.columns:
+            C = _q(c.name)
+            if c.null_rate <= NOT_NULL_MAX_RATE and (c.nulls > 0 or c.name == pk or c.name.endswith("_id")):
+                rules.append(Rule(f"{t}_{c.name}_not_null", t, f"SELECT {_select(pk, c.name)} FROM {T} WHERE {C} IS NULL",
+                                  f"{c.name} is never null", "error",
+                                  rationale=f"null in only {c.null_rate:.2%} of rows"))
+            if c.is_numeric and c.negative_rate is not None and 0 <= c.negative_rate < 1 - MOSTLY_RATE \
+                    and not SIGNED_HINT.search(c.name) and not c.name.endswith("_id"):
+                rules.append(Rule(f"{t}_{c.name}_non_negative", t, f"SELECT {_select(pk, c.name)} FROM {T} WHERE {C} < 0",
+                                  f"{c.name} is never negative", "error",
+                                  rationale=f"negative in only {c.negative_rate:.2%} of rows"))
+            if c.is_numeric and c.p99 and c.p99 > 0 and c.name != pk and not c.name.endswith("_id"):
+                rules.append(Rule(f"{t}_{c.name}_extreme", t, f"SELECT {_select(pk, c.name)} FROM {T} WHERE {C} > {20 * c.p99:.6g}",
+                                  f"{c.name} is not more than 20x its 99th percentile", "warn",
+                                  rationale=f"p99 = {c.p99:.4g}"))
+            if c.is_text and c.email_like_rate and c.email_like_rate >= 0.9:
+                rules.append(Rule(f"{t}_{c.name}_email_format", t,
+                                  f"SELECT {_select(pk, c.name)} FROM {T} WHERE {C} IS NOT NULL AND NOT regexp_matches({C}, '{EMAIL_RE}')",
+                                  f"{c.name} is a valid email address", "error",
+                                  rationale=f"{c.email_like_rate:.1%} of values look like emails"))
+            if c.is_text and 1 < c.distinct <= 20 and c.distinct_ratio < 0.05:
+                counts = con.execute(f"SELECT {C}, count(*) FROM {T} WHERE {C} IS NOT NULL GROUP BY 1").fetchall()
+                nonnull = sum(n for _, n in counts)
+                accepted = sorted(v for v, n in counts if n / nonnull >= ACCEPTED_MIN_SHARE)
+                if len(accepted) < len(counts):
+                    vals = ", ".join("'" + str(v).replace("'", "''") + "'" for v in accepted)
+                    rules.append(Rule(f"{t}_{c.name}_accepted_values", t,
+                                      f"SELECT {_select(pk, c.name)} FROM {T} WHERE {C} IS NOT NULL AND {C} NOT IN ({vals})",
+                                      f"{c.name} is one of: {', '.join(map(str, accepted))}", "error",
+                                      rationale="rare values in a low-cardinality column"))
+            if c.is_temporal:
+                rules.append(Rule(f"{t}_{c.name}_not_future", t, f"SELECT {_select(pk, c.name)} FROM {T} WHERE {C} > {now_sql}",
+                                  f"{c.name} is not in the future", "error", rationale="timestamp column"))
+            # foreign keys: *_id columns whose values (almost) all exist in another table's primary key.
+            # Integer id ranges overlap a lot, so prefer a name match, else the smallest containing table.
+            if c.name.endswith("_id") and c.name != pk:
+                cands = []
+                for t2, pk2 in pks.items():
+                    if t2 == t or not pk2:
+                        continue
+                    if _family(profiles[t2].col(pk2).dtype) != _family(c.dtype):
+                        continue  # only compare type-compatible keys
+                    contained, size = con.execute(
+                        f"SELECT avg(CASE WHEN {C} IN (SELECT {_q(pk2)} FROM {_q(t2)}) THEN 1.0 ELSE 0.0 END), "
+                        f"(SELECT count(DISTINCT {_q(pk2)}) FROM {_q(t2)}) FROM {T} WHERE {C} IS NOT NULL").fetchone()
+                    if (contained or 0) >= MOSTLY_RATE:
+                        cands.append((c.name != pk2, size, t2, pk2, contained))
+                if cands:
+                    _, _, t2, pk2, contained = min(cands)
+                    rules.append(Rule(f"{t}_{c.name}_fk_{t2}", t,
+                                      f"SELECT {_select(pk, c.name)} FROM {T} WHERE {C} IS NOT NULL "
+                                      f"AND {C} NOT IN (SELECT {_q(pk2)} FROM {_q(t2)})",
+                                      f"{c.name} references {t2}.{pk2}", "error",
+                                      rationale=f"{contained:.1%} of values found in {t2}.{pk2}"))
+    return rules

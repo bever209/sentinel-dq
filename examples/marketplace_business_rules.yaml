@@ -1,0 +1,46 @@
+# Hand-written reference rules for the demo marketplace: the business-logic checks
+# a careful engineer would write. Used as an upper bound when evaluating what the
+# Gemini rule-author agent discovers on its own.
+rules:
+- name: orders_total_matches_quantity_times_price
+  table: orders
+  severity: error
+  source: manual
+  description: total equals quantity x unit_price (to the cent)
+  sql: SELECT order_id, quantity, unit_price, total FROM orders WHERE abs(total - quantity * unit_price) > 0.01
+- name: orders_shipped_after_ordered
+  table: orders
+  severity: error
+  source: manual
+  description: an order can't ship before it was placed
+  sql: SELECT order_id, ordered_at, shipped_at FROM orders WHERE shipped_at < ordered_at
+- name: orders_refund_not_more_than_total
+  table: orders
+  severity: error
+  source: manual
+  description: refund_amount never exceeds the order total
+  sql: SELECT order_id, total, refund_amount FROM orders WHERE refund_amount > total + 0.01
+- name: orders_no_self_purchase
+  table: orders
+  severity: error
+  source: manual
+  description: buyers can't buy their own listings
+  sql: SELECT order_id, buyer_id, seller_id FROM orders WHERE buyer_id = seller_id
+- name: orders_seller_matches_listing
+  table: orders
+  severity: error
+  source: manual
+  description: the order's seller is the listing's seller
+  sql: SELECT o.order_id, o.seller_id, l.seller_id AS listing_seller FROM orders o JOIN listings l USING (listing_id) WHERE o.seller_id <> l.seller_id
+- name: orders_after_listing_created
+  table: orders
+  severity: error
+  source: manual
+  description: an order is placed after its listing was created
+  sql: SELECT o.order_id, o.ordered_at, l.created_at FROM orders o JOIN listings l USING (listing_id) WHERE o.ordered_at < l.created_at
+- name: orders_after_buyer_signup
+  table: orders
+  severity: error
+  source: manual
+  description: a buyer orders only after creating an account
+  sql: SELECT o.order_id, o.ordered_at, u.created_at FROM orders o JOIN users u ON u.user_id = o.buyer_id WHERE o.ordered_at < u.created_at
