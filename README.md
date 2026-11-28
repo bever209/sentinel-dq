@@ -37,11 +37,25 @@ profile → heuristics → constraint discovery → sentinel_pipeline (ADK Seque
 
 Discovery reached 100% cross-column recall with 0 false positives on **5 freshly generated datasets (seeds 1–5)**, not just the default one.
 
+### Stress test: dirtier data
+
+Real tables are often dirtier than 1%. Fixed "holds for 99% of rows" thresholds collapse once errors pass that level, so discovery uses two tiers. A pattern broken by ≤ 1% of rows is accepted. One broken by 1–5% must also beat a **shuffle test**: it must break at most ¼ as often as it would if one side were randomly re-paired. That lets the threshold be loose without inventing coincidental rules. Allowed values are found by the largest frequency drop (plus case-folding, so `COMPLETE` vs `completed` is caught) instead of a fixed share.
+
+Same 12,000-order datasets, previous version vs current (false positives were 0 in every run):
+
+| Broken rows per issue type | Single-column: before → now | Cross-column: before → now |
+| --- | --- | --- |
+| 0.5% | 100% → 100% | 100% → 100% |
+| 1.2% (about 20% of orders touched) | 71% → **100%** | 6% → **86%** |
+| 2.5% (about 40% of orders touched) | 29% → **57%** | 6% → **71%** |
+
+At 2.5%, what remains missed are issues affecting 6–10% of a table on their own (beyond the 5% tolerance), and `refund ≤ total`, where only about 6% of orders have a refund at all, so 1.2% bad rows is about 20% of the informative ones.
+
 ### Real data: NBA box scores (zero configuration)
 
 Run on 104,640 real NBA player box scores and 4,920 games (exported from [Courtside AI](https://github.com/bever209/courtside-ai)), with no setup, Sentinel:
 
-- inferred the primary key of `games` and found the foreign key `box_scores.game_id → games.game_id` on its own;
+- inferred the primary key of `games`, the **composite key `game_id + player_id`** of `box_scores`, and the foreign key `box_scores.game_id → games.game_id`, all on its own;
 - proposed 45 heuristic rules, correctly skipping the non-negative rule for `plus_minus`, a signed stat;
 - **rediscovered basketball's scoring rules from the data alone:** `pts = 2*fgm + fg3m + ftm`, `reb = oreb + dreb`, `fgm ≤ fga`, `fg3m ≤ fg3a`, `ftm ≤ fta`, `fg3m ≤ fgm`. These are the same checks hand-written in Courtside's StatGuard;
 - raised **0 false positives** across 109,560 rows, in under 2 seconds.
@@ -88,10 +102,11 @@ Each rule returns the **violating rows, including the primary key**, so every fa
 
 ## How the heuristics avoid false alarms
 
-- **Not null** only when a column is almost never null (≤ 2%), or it is a key.
-- **Non-negative** only when negatives are under 2%, and never for signed-looking names (`plus_minus`, `delta`, `margin`, ...).
-- **Allowed values** only for low-cardinality text columns; values under 0.5% of rows are treated as typos.
-- **Foreign keys** by value containment (≥ 98%). Integer ID ranges overlap, so a name match is preferred, otherwise the *smallest* containing table, and only type-compatible columns are compared.
+- **Not null** only when a column is almost never null (≤ 5%), or it is a key.
+- **Non-negative** only when negatives are under 5%, and never for signed-looking names (`plus_minus`, `delta`, `margin`, ...).
+- **Allowed values** only for low-cardinality text columns, cut at the largest frequency drop (at least 4×) and only if the values below it total ≤ 5% of rows, so a skewed but legitimate value is never called a typo. Case and whitespace variants of a kept value are typos.
+- **Primary keys:** `<table>_id` / `id` / a unique `*_id` column, otherwise a **composite key** of two columns that are unique together.
+- **Foreign keys** by value containment (≥ 95%). Integer ID ranges overlap, so a name match is preferred, otherwise the *smallest* containing table, and only type-compatible columns are compared.
 - **Outliers** are warnings, not errors (more than 20× the 99th percentile).
 
 ## Project layout
@@ -111,7 +126,7 @@ sentinel/
   cli.py         `sentinel` command
 agents/sentinel_agent/   `adk web` entry point
 examples/                hand-written reference business rules
-tests/                   28 tests (no network or API key needed)
+tests/                   31 tests (no network or API key needed)
 ```
 
 ## Testing
@@ -120,12 +135,11 @@ tests/                   28 tests (no network or API key needed)
 pytest -q
 ```
 
-The tests cover the SQL guard, constraint discovery (rediscovering basketball identities and finding nothing in independent random columns), primary- and foreign-key inference, full profile-level recall with zero false positives, full recall with the reference rules, the rule tester (rejecting unsafe SQL, rules missing the primary key, and over-strict rules), the agent tools (save, test, drop, no shadowing of heuristic rules, hidden tables blocked), the agent pipeline structure, and CSV loading.
+The tests cover dirty-data robustness (1.2% broken rows per issue type), composite keys with duplicate tracing, skewed-but-valid allowed values, the SQL guard, constraint discovery (rediscovering basketball identities and finding nothing in independent random columns), primary- and foreign-key inference, full profile-level recall with zero false positives, full recall with the reference rules, the rule tester (rejecting unsafe SQL, rules missing the primary key, and over-strict rules), the agent tools (save, test, drop, no shadowing of heuristic rules, hidden tables blocked), the agent pipeline structure, and CSV loading.
 
 ## Next steps
 
 - A BigQuery connector, and running the agents on Vertex AI Agent Engine.
-- Detect composite primary keys (for example `game_id + player_id`).
 - Track rule results over time and alert when a new data load breaks a rule.
 - Let the agent propose fixes (SQL `UPDATE` previews) for a human to approve.
 

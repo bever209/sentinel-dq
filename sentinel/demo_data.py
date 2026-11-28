@@ -101,6 +101,8 @@ def generate(n_users: int = 800, n_listings: int = 1500, n_orders: int = 3000,
     def pick(table: str, df: pd.DataFrame, cond=None) -> int:
         """A random row index not already corrupted (optionally satisfying cond)."""
         pool = df.index if cond is None else df.index[cond(df)]
+        if not any(df.loc[j, PK[table]] not in used[table] for j in pool):
+            raise ValueError(f"not enough eligible {table} rows to plant this many issues; lower per_issue")
         while True:
             i = int(rng.choice(pool))
             if df.loc[i, PK[table]] not in used[table]:
