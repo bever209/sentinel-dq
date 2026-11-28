@@ -1,0 +1,224 @@
+generated_at: '2026-11-28T14:46:54'
+rules:
+- name: listings_listing_id_unique
+  table: listings
+  sql: SELECT "listing_id", count(*) AS n FROM "listings" GROUP BY 1 HAVING count(*) > 1
+  description: listing_id is unique
+  severity: error
+  source: heuristic
+  rationale: primary key
+- name: listings_listing_id_not_null
+  table: listings
+  sql: SELECT "listing_id" FROM "listings" WHERE "listing_id" IS NULL
+  description: listing_id is never null
+  severity: error
+  source: heuristic
+  rationale: null in only 0.00% of rows
+- name: listings_seller_id_not_null
+  table: listings
+  sql: SELECT "listing_id", "seller_id" FROM "listings" WHERE "seller_id" IS NULL
+  description: seller_id is never null
+  severity: error
+  source: heuristic
+  rationale: null in only 0.00% of rows
+- name: listings_seller_id_fk_users
+  table: listings
+  sql: SELECT "listing_id", "seller_id" FROM "listings" WHERE "seller_id" IS NOT NULL AND "seller_id" NOT IN (SELECT
+    "user_id" FROM "users")
+  description: seller_id references users.user_id
+  severity: error
+  source: heuristic
+  rationale: 100.0% of values found in users.user_id
+- name: listings_price_non_negative
+  table: listings
+  sql: SELECT "listing_id", "price" FROM "listings" WHERE "price" < 0
+  description: price is never negative
+  severity: error
+  source: heuristic
+  rationale: negative in only 0.80% of rows
+- name: listings_price_extreme
+  table: listings
+  sql: SELECT "listing_id", "price" FROM "listings" WHERE "price" > 3965.36
+  description: price is not more than 20x its 99th percentile
+  severity: warn
+  source: heuristic
+  rationale: p99 = 198.3
+- name: listings_created_at_not_future
+  table: listings
+  sql: SELECT "listing_id", "created_at" FROM "listings" WHERE "created_at" > TIMESTAMP '2026-05-01'
+  description: created_at is not in the future
+  severity: error
+  source: heuristic
+  rationale: timestamp column
+- name: orders_order_id_unique
+  table: orders
+  sql: SELECT "order_id", count(*) AS n FROM "orders" GROUP BY 1 HAVING count(*) > 1
+  description: order_id is unique
+  severity: error
+  source: heuristic
+  rationale: primary key
+- name: orders_order_id_not_null
+  table: orders
+  sql: SELECT "order_id" FROM "orders" WHERE "order_id" IS NULL
+  description: order_id is never null
+  severity: error
+  source: heuristic
+  rationale: null in only 0.00% of rows
+- name: orders_listing_id_not_null
+  table: orders
+  sql: SELECT "order_id", "listing_id" FROM "orders" WHERE "listing_id" IS NULL
+  description: listing_id is never null
+  severity: error
+  source: heuristic
+  rationale: null in only 0.00% of rows
+- name: orders_listing_id_fk_listings
+  table: orders
+  sql: SELECT "order_id", "listing_id" FROM "orders" WHERE "listing_id" IS NOT NULL AND "listing_id" NOT IN (SELECT
+    "listing_id" FROM "listings")
+  description: listing_id references listings.listing_id
+  severity: error
+  source: heuristic
+  rationale: 100.0% of values found in listings.listing_id
+- name: orders_buyer_id_not_null
+  table: orders
+  sql: SELECT "order_id", "buyer_id" FROM "orders" WHERE "buyer_id" IS NULL
+  description: buyer_id is never null
+  severity: error
+  source: heuristic
+  rationale: null in only 0.00% of rows
+- name: orders_buyer_id_fk_users
+  table: orders
+  sql: SELECT "order_id", "buyer_id" FROM "orders" WHERE "buyer_id" IS NOT NULL AND "buyer_id" NOT IN (SELECT "user_id"
+    FROM "users")
+  description: buyer_id references users.user_id
+  severity: error
+  source: heuristic
+  rationale: 99.6% of values found in users.user_id
+- name: orders_seller_id_not_null
+  table: orders
+  sql: SELECT "order_id", "seller_id" FROM "orders" WHERE "seller_id" IS NULL
+  description: seller_id is never null
+  severity: error
+  source: heuristic
+  rationale: null in only 0.00% of rows
+- name: orders_seller_id_fk_users
+  table: orders
+  sql: SELECT "order_id", "seller_id" FROM "orders" WHERE "seller_id" IS NOT NULL AND "seller_id" NOT IN (SELECT
+    "user_id" FROM "users")
+  description: seller_id references users.user_id
+  severity: error
+  source: heuristic
+  rationale: 100.0% of values found in users.user_id
+- name: orders_quantity_non_negative
+  table: orders
+  sql: SELECT "order_id", "quantity" FROM "orders" WHERE "quantity" < 0
+  description: quantity is never negative
+  severity: error
+  source: heuristic
+  rationale: negative in only 0.00% of rows
+- name: orders_quantity_extreme
+  table: orders
+  sql: SELECT "order_id", "quantity" FROM "orders" WHERE "quantity" > 60
+  description: quantity is not more than 20x its 99th percentile
+  severity: warn
+  source: heuristic
+  rationale: p99 = 3
+- name: orders_unit_price_non_negative
+  table: orders
+  sql: SELECT "order_id", "unit_price" FROM "orders" WHERE "unit_price" < 0
+  description: unit_price is never negative
+  severity: error
+  source: heuristic
+  rationale: negative in only 0.00% of rows
+- name: orders_unit_price_extreme
+  table: orders
+  sql: SELECT "order_id", "unit_price" FROM "orders" WHERE "unit_price" > 3871.8
+  description: unit_price is not more than 20x its 99th percentile
+  severity: warn
+  source: heuristic
+  rationale: p99 = 193.6
+- name: orders_total_non_negative
+  table: orders
+  sql: SELECT "order_id", "total" FROM "orders" WHERE "total" < 0
+  description: total is never negative
+  severity: error
+  source: heuristic
+  rationale: negative in only 0.00% of rows
+- name: orders_total_extreme
+  table: orders
+  sql: SELECT "order_id", "total" FROM "orders" WHERE "total" > 6127.54
+  description: total is not more than 20x its 99th percentile
+  severity: warn
+  source: heuristic
+  rationale: p99 = 306.4
+- name: orders_status_accepted_values
+  table: orders
+  sql: SELECT "order_id", "status" FROM "orders" WHERE "status" IS NOT NULL AND "status" NOT IN ('cancelled', 'completed',
+    'pending', 'refunded', 'shipped')
+  description: 'status is one of: cancelled, completed, pending, refunded, shipped'
+  severity: error
+  source: heuristic
+  rationale: rare values in a low-cardinality column
+- name: orders_ordered_at_not_future
+  table: orders
+  sql: SELECT "order_id", "ordered_at" FROM "orders" WHERE "ordered_at" > TIMESTAMP '2026-05-01'
+  description: ordered_at is not in the future
+  severity: error
+  source: heuristic
+  rationale: timestamp column
+- name: orders_shipped_at_not_future
+  table: orders
+  sql: SELECT "order_id", "shipped_at" FROM "orders" WHERE "shipped_at" > TIMESTAMP '2026-05-01'
+  description: shipped_at is not in the future
+  severity: error
+  source: heuristic
+  rationale: timestamp column
+- name: orders_refund_amount_non_negative
+  table: orders
+  sql: SELECT "order_id", "refund_amount" FROM "orders" WHERE "refund_amount" < 0
+  description: refund_amount is never negative
+  severity: error
+  source: heuristic
+  rationale: negative in only 0.00% of rows
+- name: orders_refund_amount_extreme
+  table: orders
+  sql: SELECT "order_id", "refund_amount" FROM "orders" WHERE "refund_amount" > 1000.2
+  description: refund_amount is not more than 20x its 99th percentile
+  severity: warn
+  source: heuristic
+  rationale: p99 = 50.01
+- name: users_user_id_unique
+  table: users
+  sql: SELECT "user_id", count(*) AS n FROM "users" GROUP BY 1 HAVING count(*) > 1
+  description: user_id is unique
+  severity: error
+  source: heuristic
+  rationale: primary key
+- name: users_user_id_not_null
+  table: users
+  sql: SELECT "user_id" FROM "users" WHERE "user_id" IS NULL
+  description: user_id is never null
+  severity: error
+  source: heuristic
+  rationale: null in only 0.00% of rows
+- name: users_email_not_null
+  table: users
+  sql: SELECT "user_id", "email" FROM "users" WHERE "email" IS NULL
+  description: email is never null
+  severity: error
+  source: heuristic
+  rationale: null in only 1.50% of rows
+- name: users_email_email_format
+  table: users
+  sql: SELECT "user_id", "email" FROM "users" WHERE "email" IS NOT NULL AND NOT regexp_matches("email", '^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$')
+  description: email is a valid email address
+  severity: error
+  source: heuristic
+  rationale: 98.5% of values look like emails
+- name: users_created_at_not_future
+  table: users
+  sql: SELECT "user_id", "created_at" FROM "users" WHERE "created_at" > TIMESTAMP '2026-05-01'
+  description: created_at is not in the future
+  severity: error
+  source: heuristic
+  rationale: timestamp column
