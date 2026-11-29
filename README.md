@@ -1,4 +1,4 @@
-# 🛡️ Sentinel  
+# Sentinel  
 
 **An agentic data-quality auditor. Point it at any database. It profiles the data, proposes SQL validation rules, and uses Gemini agents (Google ADK) to write and test the business-logic rules that profiling alone can't find.**
 
