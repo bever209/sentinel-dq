@@ -2,6 +2,12 @@
 
 **An agentic data-quality auditor. Point it at any database. It profiles the data, proposes SQL validation rules, and uses Gemini agents (Google ADK) to write and test the business-logic rules that profiling alone can't find.**
 
+**At a glance**
+
+- **Demo with 204 planted errors:** found 100% of single-column and cross-column errors with 0 false positives, using no hand-written rules.
+- **Real NBA data, zero setup:** inferred keys and rediscovered basketball's scoring rules (`pts = 2*fgm + fg3m + ftm`, `reb = oreb + dreb`) with 0 false positives across 109K rows in under 2 seconds.
+- **Agents with guardrails:** Gemini agents (Google ADK) write business-logic rules, and a rule is saved only if it is valid read-only SQL that returns the primary key and flags under 20% of rows.
+
 Most data-quality tools need someone to hand-write every check. Sentinel uses three layers, each catching what the one before can't:
 
 1. **Profiler + heuristics (deterministic):** column statistics produce rules for nulls, unique keys, non-negative values, formats, allowed values, foreign keys, future dates and extreme outliers.
@@ -29,7 +35,7 @@ profile → heuristics → constraint discovery → sentinel_pipeline (ADK Seque
 | Heuristics only | 31 | 41% | **100%** | 0% | 0% | 0 |
 | + constraint discovery | 44 | 82% | 100% | **100%** | 0% | 0 |
 | + hand-written reference rules | 41 | 100% | 100% | 100% | 100% | 0 |
-| + Gemini agents | run `sentinel evaluate --agent` | | | | | |
+| + Gemini agents | not benchmarked yet (needs a Gemini key: `sentinel evaluate --agent`) | | | | | |
 
 - **Single-column issues:** missing and malformed emails, duplicate orders, negative prices, orphan buyers, invalid statuses, future dates.
 - **Cross-column/table issues** (all found by discovery, none by heuristics): `total ≠ quantity × unit_price`, shipped before ordered, refund > total, buyer = seller, order seller ≠ listing seller, order before the listing existed, order before the buyer signed up.
