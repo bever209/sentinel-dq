@@ -29,6 +29,9 @@ class ColumnProfile:
     p01: float | None = None
     p99: float | None = None
     negative_rate: float | None = None
+    log_median: float | None = None   # median and MAD of ln(x) over x > 0 (robust scale for outliers)
+    log_mad: float | None = None
+    positive: int | None = None
     top_values: list = field(default_factory=list)  # [(value, count)]
     email_like_rate: float | None = None
 
@@ -91,6 +94,8 @@ def profile_table(con: duckdb.DuckDBPyConnection, table: str, top_k: int = 8) ->
             p.mean, p.p01, p.p99, p.negative_rate = con.execute(
                 f"SELECT avg({c}), quantile_cont({c}, 0.01), quantile_cont({c}, 0.99), "
                 f"avg(CASE WHEN {c} < 0 THEN 1.0 ELSE 0.0 END) FROM {_q(table)} WHERE {c} IS NOT NULL").fetchone()
+            p.log_median, p.log_mad, p.positive = con.execute(
+                f"SELECT median(ln({c})), mad(ln({c})), count(*) FROM {_q(table)} WHERE {c} > 0").fetchone()
         if p.is_text:
             p.email_like_rate = con.execute(
                 f"SELECT avg(CASE WHEN regexp_matches({c}, ?) THEN 1.0 ELSE 0.0 END) FROM {_q(table)} WHERE {c} IS NOT NULL",

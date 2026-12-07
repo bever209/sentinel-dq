@@ -12,36 +12,26 @@ on clean data:
     temporal     child.t >= parent.t   (a child event can't precede its parent)
     equality     child.x = parent.x    (same-named attribute copied from the parent)
 
-A candidate is accepted if at most 1% of rows break it. If 1-5% break it (dirty data),
-it must also beat chance, judged against c, the violation rate when one side is randomly
-shuffled (re-paired):
+Every candidate is judged by one test, sentinel.stats.beats_chance: it may break on at most
+epsilon = 5% of rows, the share of rows that look random (d = r / c, with c the violation rate
+after a random shuffle) must be at most 1/2, and a Chernoff bound on the binomial p-value must
+be below 0.001. The one exception is "two foreign keys differ" (buyer <> seller): random pairs
+are almost never equal, so chance can't show it; it comes from the schema (two references to
+the same table) and only needs r within epsilon.
 
-  Mixture model. Suppose a share pi of rows follow the rule (never violate it) and the rest
-  behave like random pairs (violate at rate c). Then the expected violation rate is
-  r = (1 - pi) * c, so d = r / c estimates the share of rows that do NOT follow the rule.
-  (1 - d is a chance-corrected strength, the same idea as Cohen's kappa.)
+Arithmetic identities allow exactly the rounding error the data can have: half the unit the
+target column is recorded in (0.005 for cents, 0.5 for integers), found by sentinel.stats.resolution.
 
-  Effect size: d <= 1/2. If more than half the rows don't follow a pattern, "a rule with
-  mostly bad data" and "no rule" can't be told apart (50% is the breakdown point of any
-  robust estimate), so the rule must explain a majority of rows.
-
-  Significance: a pattern can look strong by luck on few rows. Under "no rule", violations
-  are Binomial(n, c). The p-value P(X <= k) is bounded with the Chernoff bound
-  exp(-n * KL(r || c)) and must be below ALPHA, a Bonferroni-style level for the tens of
-  candidates a typical run tests (0.05 / 50).
-
-Calibration (11 demo and stress datasets, 132 candidates): real rules in the 1-5% zone had
-d = 0.01-0.50 at 1.2% planted errors. The only coincidental pattern that reached the zone
-(refund <= unit_price, true only for single-item orders) had d = 0.63-0.96 on every dataset,
-so 1/2 rejects it with margin. Real rules at 2.5% errors can reach d = 0.77 and are still
-missed: from (r, c) alone they look like that coincidence, and missing a rule is cheaper
-than inventing one.
+Calibration (11 demo and stress datasets, 132 candidates): real rules had d = 0.00-0.50 at
+1.2% planted errors. The only coincidental pattern under the 5% cap (refund <= unit_price,
+true only for single-item orders) had d = 0.63-0.96 on every dataset, so 1/2 rejects it
+with margin. Real rules at 2.5% errors can reach d = 0.77 and are still missed: from (r, c)
+alone they look like that coincidence, and missing a rule is cheaper than inventing one.
 """
 
 from __future__ import annotations
 
 import itertools
-import math
 import os
 import re
 
@@ -50,12 +40,8 @@ import numpy as np
 
 from sentinel.profile import TableProfile, _q, key_columns
 from sentinel.rules import Rule
+from sentinel.stats import ERROR_TOLERANCE as EPS, beats_chance, resolution, within_tolerance
 
-STRICT_RATE = 0.01        # an invariant broken by <= 1% of rows is accepted outright
-HOLD_RATE = 0.95          # between 1% and 5% broken, it must also beat chance:
-MAX_RANDOM_SHARE = 0.5    # and d = r / c (share of rows that look random) must be at most 1/2
-ALPHA = 0.001             # and r must be significantly below c (Chernoff bound on the binomial p-value)
-MIN_SUPPORT = 30          # and be checkable on at least this many rows
 SAMPLE_ROWS = 200_000     # NumPy search sample for arithmetic identities
 MONEY = re.compile(r"(price|total|amount|cost|refund|fee|paid|revenue|subtotal|tax|balance|charge)", re.I)
 
@@ -87,8 +73,8 @@ def _numeric_cols(tp: TableProfile) -> list[str]:
 
 def _violation_rate(con, sql_total: str, sql_bad: str) -> tuple[int, float]:
     n = con.execute(sql_total).fetchone()[0] or 0
-    if n < MIN_SUPPORT:
-        return n, 1.0
+    if n == 0:
+        return 0, 1.0
     bad = con.execute(sql_bad).fetchone()[0] or 0
     return n, bad / n
 
@@ -105,25 +91,14 @@ def _chance_rate(con, base_from: str, a_expr: str, b_expr: str, op: str, where: 
     return con.execute(sql).fetchone()[0] or 0.0
 
 
-def _p_below_chance(k_rate: float, n: int, c: float) -> float:
-    """Upper bound on P(X <= n*k_rate) for X ~ Binomial(n, c): exp(-n * KL(k_rate || c))."""
-    if k_rate >= c:
-        return 1.0
-    q = k_rate
-    kl = (q * math.log(q / c) if q > 0 else 0.0) + (1 - q) * math.log((1 - q) / (1 - c))
-    return math.exp(-n * kl)
-
-
 def _strong(rate: float, n: int, chance_fn) -> bool:
-    """Accept if rarely broken; if broken more often (dirty data), require it to clearly beat chance."""
-    if rate <= STRICT_RATE:
-        return True
-    if rate > 1 - HOLD_RATE:
-        return False
-    c = chance_fn()
-    if c <= 0:
-        return False
-    return rate / c <= MAX_RANDOM_SHARE and _p_below_chance(rate, n, c) <= ALPHA
+    """beats_chance, skipping the shuffle query when the pattern already breaks too often."""
+    return within_tolerance(rate, n) and beats_chance(rate, n, chance_fn())
+
+
+def _tol_sql(res: float, col: str) -> str:
+    """SQL tolerance: half the recorded unit, plus float noise."""
+    return f"({res / 2:.10g} + 1e-9 * abs({col}))"
 
 
 def _sel(pk: str | None, *cols: str) -> str:
@@ -149,21 +124,38 @@ def discover(con: duckdb.DuckDBPyConnection, profiles: dict[str, TableProfile],
             A, B = _q(a), _q(b)
             n, rate = _violation_rate(con, f"SELECT count(*) FROM {T} WHERE {A} IS NOT NULL AND {B} IS NOT NULL",
                                       f"SELECT count(*) FROM {T} WHERE {A} > {B}{tol}")
-            # skip a <= b if b <= a also holds (the columns are equal): equality isn't an order
-            if rate <= 1 - HOLD_RATE and _strong(rate, n, lambda: _chance_rate(con, f"FROM {T}", A, B, f"A > B{tol}")):
-                same = con.execute(f"SELECT avg(CASE WHEN {A} = {B} THEN 1.0 ELSE 0 END) FROM {T} "
-                                   f"WHERE {A} IS NOT NULL AND {B} IS NOT NULL").fetchone()[0] or 0
-                if same > 0.9:
+            # if b <= a also passes, the columns are (almost always) equal: that's equality, not an order
+            if _strong(rate, n, lambda: _chance_rate(con, f"FROM {T}", A, B, f"A > B{tol}")):
+                n2, rate2 = _violation_rate(con, f"SELECT count(*) FROM {T} WHERE {A} IS NOT NULL AND {B} IS NOT NULL",
+                                            f"SELECT count(*) FROM {T} WHERE {B} > {A}{tol}")
+                if _strong(rate2, n2, lambda: _chance_rate(con, f"FROM {T}", B, A, f"A > B{tol}")):
                     continue
                 rules.append(Rule(f"{t}_{a}_le_{b}", t, f"SELECT {_sel(pkq, A, B)} FROM {T} WHERE {A} > {B}{tol}",
                                   f"{a} <= {b}", "error", "discovered",
                                   f"holds for {1 - rate:.2%} of {n:,} rows"))
 
         # ---- arithmetic identities c = a + b, c = a * b (NumPy search, SQL verify) ----
+        # Clean rows may differ only by rounding: half the unit c is recorded in. The chance baseline
+        # re-pairs c with another row's (a, b) via one fixed random permutation of the sample.
         if len(num) >= 3:
             cols_sql = ", ".join(f"CAST({_q(c)} AS DOUBLE) AS {_q(c)}" for c in num)
             X = con.execute(f"SELECT {cols_sql} FROM {T} USING SAMPLE {SAMPLE_ROWS} ROWS").fetchnumpy()
             arr = {c: np.asarray(X[c], dtype=float) for c in num}
+            res = {c: resolution(arr[c]) for c in num}
+            perm = np.random.default_rng(0).permutation(len(arr[num[0]]))
+
+            def judge(pred: np.ndarray, y: np.ndarray, rows: np.ndarray, unit: float) -> tuple[bool, float]:
+                """(accepted, violation rate) for y = pred on `rows`, via beats_chance against shuffled y."""
+                tol = unit / 2 + 1e-9 * np.abs(y)
+                if not rows.any():
+                    return False, 1.0
+                r = 1 - np.mean((np.abs(pred - y) <= tol)[rows])
+                if not within_tolerance(r, int(rows.sum())):
+                    return False, r
+                rows_s = rows & ~np.isnan(y[perm])
+                c_ch = 1 - np.mean((np.abs(pred - y[perm]) <= tol[perm])[rows_s]) if rows_s.any() else 0.0
+                return beats_chance(r, int(rows.sum()), c_ch), r
+
             for c in num:
                 yc = arr[c]
                 if np.nanstd(yc) == 0:
@@ -172,27 +164,24 @@ def discover(con: duckdb.DuckDBPyConnection, profiles: dict[str, TableProfile],
                     for op, f in (("+", np.add), ("*", np.multiply)):
                         pred = f(arr[a], arr[b])
                         ok = ~(np.isnan(pred) | np.isnan(yc))
-                        if ok.sum() < MIN_SUPPORT:
-                            continue
-                        # the identity must also hold where neither operand is neutral (0 for +, 1 for *),
+                        # it must hold on all rows AND where neither operand is neutral (0 for +, 1 for *),
                         # otherwise "c = a + 0" style coincidences would pass
                         neutral = 0.0 if op == "+" else 1.0
-                        close = np.abs(pred - yc) <= 0.01 + 1e-9 * np.abs(yc)
                         informative = ok & (arr[a] != neutral) & (arr[b] != neutral)
-                        if informative.sum() < MIN_SUPPORT:
-                            continue
-                        hold = np.mean(close[ok])
-                        if hold >= HOLD_RATE and np.mean(close[informative]) >= HOLD_RATE:
+                        ok_all, r_all = judge(pred, yc, ok, res[c])
+                        ok_inf, _ = judge(pred, yc, informative, res[c])
+                        if ok_all and ok_inf:
                             A, B, C = _q(a), _q(b), _q(c)
                             rules.append(Rule(
                                 f"{t}_{c}_eq_{a}_{'plus' if op == '+' else 'times'}_{b}", t,
                                 f"SELECT {_sel(pkq, A, B, C)} FROM {T} "
-                                f"WHERE abs({C} - ({A} {op} {B})) > 0.01",
+                                f"WHERE abs({C} - ({A} {op} {B})) > {_tol_sql(res[c], C)}",
                                 f"{c} = {a} {op} {b}", "error", "discovered",
-                                f"holds for {hold:.2%} of sampled rows"))
+                                f"holds for {1 - r_all:.2%} of sampled rows (within ±{res[c] / 2:g})"))
 
         # ---- integer-weighted linear identities, e.g. pts = 2*fgm + fg3m + ftm ----
-        # least squares over the other numeric columns, coefficients rounded to small integers, then verified
+        # Search: least squares over the other numeric columns, coefficients rounded to small integers.
+        # (The search limits, |w| <= 5 and 3-5 terms, only bound what is tried; acceptance is judge().)
         if len(num) >= 3:
             seen_sets: set[frozenset] = set()
             # try the largest-valued columns as targets first, so totals land on the left (pts = 2*fgm + ...)
@@ -201,14 +190,14 @@ def discover(con: duckdb.DuckDBPyConnection, profiles: dict[str, TableProfile],
                 M = np.column_stack([arr[x] for x in others])
                 y = arr[c]
                 ok = ~(np.isnan(M).any(axis=1) | np.isnan(y))
-                if ok.sum() < MIN_SUPPORT or np.nanstd(y) == 0:
-                    continue
+                if ok.sum() < len(others) + 1 or np.nanstd(y) == 0:
+                    continue  # fewer rows than unknowns: least squares is underdetermined
                 coef, *_ = np.linalg.lstsq(M[ok], y[ok], rcond=None)
-                # dirty rows pull plain least squares off the true coefficients: refit on the rows that
-                # fit best (a simple trimmed / iteratively reweighted fit), twice
+                # up to epsilon of rows may be dirty and pull plain least squares off the true coefficients:
+                # refit on the 1 - epsilon best-fitting rows (a trimmed fit), twice
                 for _ in range(2):
                     resid = np.abs(M[ok] @ coef - y[ok])
-                    keep = resid <= np.quantile(resid, HOLD_RATE)
+                    keep = resid <= np.quantile(resid, 1 - EPS)
                     coef, *_ = np.linalg.lstsq(M[ok][keep], y[ok][keep], rcond=None)
                 k = np.round(coef)
                 if not np.allclose(coef, k, atol=0.05):
@@ -217,7 +206,8 @@ def discover(con: duckdb.DuckDBPyConnection, profiles: dict[str, TableProfile],
                 if not 3 <= len(terms) <= 5 or any(abs(w) > 5 for w, _ in terms):
                     continue  # 2-term identities are covered above; keep formulas short
                 pred = sum(w * arr[x] for w, x in terms)
-                if np.mean(np.abs(pred[ok] - y[ok]) <= 0.01) < HOLD_RATE:
+                accepted, r_lin = judge(pred, y, ok, res[c])
+                if not accepted:
                     continue
                 cols = frozenset([c, *[x for _, x in terms]])
                 if cols in seen_sets:
@@ -228,12 +218,11 @@ def discover(con: duckdb.DuckDBPyConnection, profiles: dict[str, TableProfile],
                     return q(x) if abs(w) == 1 else f"{abs(w)} * {q(x)}"
                 expr = " ".join(("- " if w < 0 else ("+ " if i else "")) + fmt(w, x, _q) for i, (w, x) in enumerate(terms))
                 label = " ".join(("- " if w < 0 else ("+ " if i else "")) + fmt(w, x).replace(" * ", "*") for i, (w, x) in enumerate(terms))
-                name = f"{t}_{c}_linear_identity"
-                if True:
-                    rules.append(Rule(name, t,
-                                      f"SELECT {_sel(pkq, _q(c), *[_q(x) for _, x in terms])} FROM {T} "
-                                      f"WHERE abs({_q(c)} - ({expr})) > 0.01",
-                                      f"{c} = {label}", "error", "discovered", "exact linear identity found by least squares"))
+                rules.append(Rule(f"{t}_{c}_linear_identity", t,
+                                  f"SELECT {_sel(pkq, _q(c), *[_q(x) for _, x in terms])} FROM {T} "
+                                  f"WHERE abs({_q(c)} - ({expr})) > {_tol_sql(res[c], _q(c))}",
+                                  f"{c} = {label}", "error", "discovered",
+                                  f"exact linear identity found by least squares; holds for {1 - r_lin:.2%} of sampled rows"))
 
         # ---- two foreign keys into the same parent are never equal ----
         my_fks = [(col, parent) for (child, col, parent, _) in fks if child == t]
@@ -244,7 +233,7 @@ def discover(con: duckdb.DuckDBPyConnection, profiles: dict[str, TableProfile],
             n, rate = _violation_rate(con, f"SELECT count(*) FROM {T} WHERE {C1} IS NOT NULL AND {C2} IS NOT NULL",
                                       f"SELECT count(*) FROM {T} WHERE {C1} = {C2}")
             # chance baseline for "never equal" is tiny, so only the hold threshold applies here
-            if rate <= 1 - HOLD_RATE:
+            if within_tolerance(rate, n):
                 rules.append(Rule(f"{t}_{c1}_ne_{c2}", t, f"SELECT {_sel(pkq, C1, C2)} FROM {T} WHERE {C1} = {C2}",
                                   f"{c1} and {c2} are different {p1}", "error", "discovered",
                                   f"different in {1 - rate:.2%} of {n:,} rows"))
@@ -260,7 +249,7 @@ def discover(con: duckdb.DuckDBPyConnection, profiles: dict[str, TableProfile],
             for pt in [x.name for x in ptp.columns if x.is_temporal]:
                 n, rate = _violation_rate(con, f"SELECT count(*) {join} WHERE c.{_q(ct)} IS NOT NULL AND p.{_q(pt)} IS NOT NULL",
                                           f"SELECT count(*) {join} WHERE c.{_q(ct)} < p.{_q(pt)}")
-                if rate <= 1 - HOLD_RATE and _strong(rate, n, lambda: _chance_rate(con, join, f"c.{_q(ct)}", f"p.{_q(pt)}", "A < B")):
+                if _strong(rate, n, lambda: _chance_rate(con, join, f"c.{_q(ct)}", f"p.{_q(pt)}", "A < B")):
                     rules.append(Rule(f"{child}_{ct}_after_{parent}_{pt}_via_{col}", child,
                                       f"SELECT {sel_pk}c.{_q(ct)}, p.{_q(pt)} AS {parent}_{pt} {join} WHERE c.{_q(ct)} < p.{_q(pt)}",
                                       f"{child}.{ct} is not before {parent}.{pt} (via {col})", "error", "discovered",
@@ -270,7 +259,7 @@ def discover(con: duckdb.DuckDBPyConnection, profiles: dict[str, TableProfile],
             X = _q(x)
             n, rate = _violation_rate(con, f"SELECT count(*) {join} WHERE c.{X} IS NOT NULL AND p.{X} IS NOT NULL",
                                       f"SELECT count(*) {join} WHERE c.{X} <> p.{X}")
-            if rate <= 1 - HOLD_RATE and _strong(rate, n, lambda: _chance_rate(con, join, f"c.{X}", f"p.{X}", "A <> B")):
+            if _strong(rate, n, lambda: _chance_rate(con, join, f"c.{X}", f"p.{X}", "A <> B")):
                 rules.append(Rule(f"{child}_{x}_matches_{parent}_via_{col}", child,
                                   f"SELECT {sel_pk}c.{X}, p.{X} AS {parent}_{x} {join} WHERE c.{X} <> p.{X}",
                                   f"{child}.{x} equals {parent}.{x} (via {col})", "error", "discovered",

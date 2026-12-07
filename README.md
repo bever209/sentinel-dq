@@ -5,7 +5,7 @@
 **At a glance**
 
 - **Demo with 204 planted errors:** found 100% of single-column and cross-column errors with 0 false positives, using no hand-written rules.
-- **Real NBA data, zero setup:** inferred keys and rediscovered basketball's scoring rules (`pts = 2*fgm + fg3m + ftm`, `reb = oreb + dreb`) with 0 false positives across 109K rows in under 2 seconds.
+- **Real NBA data, zero setup:** inferred keys and rediscovered basketball's scoring rules (`pts = 2*fgm + fg3m + ftm`, `reb = oreb + dreb`) with 0 false positives across 109K rows in about 4 seconds.
 - **Agents with guardrails:** Gemini agents (Google ADK) write business-logic rules, and a rule is saved only if it is valid read-only SQL that returns the primary key and flags under 20% of rows.
 
 Most data-quality tools need someone to hand-write every check. Sentinel uses three layers, each catching what the one before can't:
@@ -32,9 +32,9 @@ profile → heuristics → constraint discovery → sentinel_pipeline (ADK Seque
 
 | Rule set | Rules | Recall | Single-column (84) | Cross-column/table (84) | Conditional (36) | False-positive rows |
 | --- | --- | --- | --- | --- | --- | --- |
-| Heuristics only | 31 | 41% | **100%** | 0% | 0% | 0 |
-| + constraint discovery | 44 | 82% | 100% | **100%** | 0% | 0 |
-| + hand-written reference rules | 41 | 100% | 100% | 100% | 100% | 0 |
+| Heuristics only | 30 | 41% | **100%** | 0% | 0% | 0 |
+| + constraint discovery | 43 | 82% | 100% | **100%** | 0% | 0 |
+| + hand-written reference rules | 40 | 100% | 100% | 100% | 100% | 0 |
 | + Gemini agents | not benchmarked yet (needs a Gemini key: `sentinel evaluate --agent`) | | | | | |
 
 - **Single-column issues:** missing and malformed emails, duplicate orders, negative prices, orphan buyers, invalid statuses, future dates.
@@ -43,26 +43,34 @@ profile → heuristics → constraint discovery → sentinel_pipeline (ADK Seque
 
 Discovery reached 100% cross-column recall with 0 false positives on **5 freshly generated datasets (seeds 1–5)**, not just the default one.
 
+### How Sentinel decides a pattern is a rule
+
+Every threshold comes from two numbers, defined once in [`sentinel/stats.py`](sentinel/stats.py): the error tolerance **ε = 5%** (the most rows a rule may flag) and the false-discovery level **α = 0.001** (0.05 spread over the roughly 50 candidates a run tests).
+
+- **Tolerance, tested rather than cut off.** A rule is dropped only if its exception rate is *significantly* above ε (Chernoff bound on the binomial tail, p ≤ α). 150 bad emails out of 2,850 (5.26%) is sampling noise around 5%; 8% is not. The same test is used for not-null, non-negative, email format, foreign keys, the typo tail of allowed values, and discovered patterns.
+- **Beating chance.** For a discovered pattern, `c` is how often it breaks after one column is randomly shuffled. If some rows follow the pattern and the rest behave like random pairs, the violation rate is `r = (share not following) × c`, so `d = r / c` estimates the share of rows that don't follow it (`1 − d` is a chance-corrected strength, like Cohen's kappa).
+  - **Effect size, `d ≤ 1/2`:** if more than half the rows don't follow a pattern, "a rule with mostly bad data" and "no rule" can't be told apart (50% is the breakdown point of robust estimation).
+  - **Significance:** under "no rule", violations are Binomial(n, c), and the p-value (Chernoff bound) must be ≤ α. For a pattern that random pairs break 20% of the time, 0 violations in 20 rows proves nothing (chance gives that 1% of the time), while 0 in 40 does (0.01%).
+  - **Checked against data:** across 11 generated datasets, real rules had `d` = 0.00–0.50 at 1.2% errors. The one coincidental pattern under the 5% cap (`refund ≤ unit_price`, true only for single-item orders) had `d` = 0.63–0.96, so 1/2 rejects it with margin.
+- **Formulas allow exactly the rounding error the data can have:** half the unit the column is recorded in (±0.005 for cents, ±0.5 for integers), detected from the values.
+- **Category typos** must be at least 4× rarer than the rarest real value *and* that gap must be statistically real: if the two counts came from equally common values, the smaller would follow Binomial(m + t, ½). So 232 vs 6 counts as a gap, but 20 vs 5 doesn't.
+- **Outliers** (warnings) use a robust z-score on a log scale (median and MAD), with the cutoff set so that n clean values would raise at most 0.05 false warnings in expectation: z = Φ⁻¹(1 − 0.05 / n).
+
+What is still a judgment call, not derived: the 4× effect size for typos, the 20% cap on agent-written rules, and the name hints (`plus_minus` is signed, `price` and `total` are money).
+
 ### Stress test: dirtier data
 
-Real tables are often dirtier than 1%. Fixed "holds for 99% of rows" thresholds collapse once errors pass that level, so discovery uses two tiers. A pattern broken by ≤ 1% of rows is accepted. One broken by 1–5% must also clearly beat chance, where chance `c` is how often it breaks after one column is randomly shuffled:
-
-- **Mixture model:** if some rows follow the rule and the rest behave like random pairs, the violation rate is `r = (share not following) × c`. So `d = r / c` estimates the share of rows that don't follow the rule (`1 − d` is a chance-corrected strength, like Cohen's kappa).
-- **Effect size, `d ≤ 1/2`:** if more than half the rows don't follow a pattern, "a rule with mostly bad data" and "no rule" can't be told apart (50% is the breakdown point of robust estimation).
-- **Significance:** under "no rule", violations are Binomial(n, c). The p-value, bounded with a Chernoff bound, must be below 0.001 (0.05 spread over about 50 candidates), so small tables can't produce a rule by luck.
-- **Checked against data:** across 11 generated datasets, real rules in the 1–5% zone had `d` = 0.01–0.50 at 1.2% errors. The one coincidental pattern that reached the zone (`refund ≤ unit_price`, true only for single-item orders) had `d` = 0.63–0.96, so 1/2 rejects it with margin. An earlier fixed cutoff of `d ≤ 1/4` was a guess and rejected real rules.
-
-Allowed values are found by the largest frequency drop (plus case-folding, so `COMPLETE` vs `completed` is caught) instead of a fixed share.
-
-Same 12,000-order datasets (5 seeds each), fixed 99% threshold → `d ≤ 1/4` → current version. False positives were 0 in every run:
+Same 12,000-order datasets (5 seeds each): fixed 99% thresholds → a guessed `d ≤ 1/4` → the current statistics. False positives were 0 in every run:
 
 | Broken rows per issue type | Single-column | Cross-column |
 | --- | --- | --- |
 | 0.5% | 100% → 100% → 100% | 100% → 100% → 100% |
 | 1.2% (about 20% of orders touched) | 71% → 100% → 100% | 6% → 86% → **100%** (4 of 5 seeds; 86% on the fifth) |
-| 2.5% (about 40% of orders touched) | 29% → 57% → 57% | 6% → 71% → **86%** |
+| 2.5% (about 40% of orders touched) | 29% → 57% → **71%** | 6% → 71% → **86%** |
 
-At 2.5%, what remains missed are issues affecting 6–10% of a table on their own (beyond the 5% tolerance), and `refund ≤ total`: only about 6% of orders have a refund, so 2.5% bad rows means about 40% of the informative rows are bad (`d` ≈ 0.7–0.77), which looks the same as a coincidence.
+At 2.5%, what remains missed is beyond what any rule should tolerate:
+- The users table is much smaller than orders, so there 10% of emails are missing and 11% are malformed, well past ε.
+- `refund ≤ total`: only about 6% of orders have a refund, so 2.5% bad rows means about 40% of the informative rows are bad (`d` ≈ 0.7–0.77), which looks the same as a coincidence.
 
 ### Real data: NBA box scores (zero configuration)
 
@@ -71,7 +79,7 @@ Run on 104,640 real NBA player box scores and 4,920 games (exported from [Courts
 - inferred the primary key of `games`, the **composite key `game_id + player_id`** of `box_scores`, and the foreign key `box_scores.game_id → games.game_id`, all on its own;
 - proposed 45 heuristic rules, correctly skipping the non-negative rule for `plus_minus`, a signed stat;
 - **rediscovered basketball's scoring rules from the data alone:** `pts = 2*fgm + fg3m + ftm`, `reb = oreb + dreb`, `fgm ≤ fga`, `fg3m ≤ fg3a`, `ftm ≤ fta`, `fg3m ≤ fgm`. These are the same checks hand-written in Courtside's StatGuard;
-- raised **0 false positives** across 109,560 rows, in under 2 seconds.
+- raised **0 false positives** across 109,560 rows, in about 4 seconds.
 
 ## Quick start
 
@@ -115,12 +123,11 @@ Each rule returns the **violating rows, including the primary key**, so every fa
 
 ## How the heuristics avoid false alarms
 
-- **Not null** only when a column is almost never null (≤ 5%), or it is a key.
-- **Non-negative** only when negatives are under 5%, and never for signed-looking names (`plus_minus`, `delta`, `margin`, ...).
-- **Allowed values** only for low-cardinality text columns, cut at the largest frequency drop (at least 4×) and only if the values below it total ≤ 5% of rows, so a skewed but legitimate value is never called a typo. Case and whitespace variants of a kept value are typos.
+- **Not null, non-negative, email format, foreign keys:** proposed only when the exceptions are within ε (see above). Non-negative is never proposed for signed-looking names (`plus_minus`, `delta`, `margin`, ...).
+- **Allowed values** only for text columns with at most 20 values, each appearing 20+ times on average. The cut is at the largest frequency drop, with the 4× and significance tests above, so a skewed but legitimate value is never called a typo. Case and whitespace variants of a kept value are typos.
 - **Primary keys:** `<table>_id` / `id` / a unique `*_id` column, otherwise a **composite key** of two columns that are unique together.
-- **Foreign keys** by value containment (≥ 95%). Integer ID ranges overlap, so a name match is preferred, otherwise the *smallest* containing table, and only type-compatible columns are compared.
-- **Outliers** are warnings, not errors (more than 20× the 99th percentile).
+- **Foreign keys** by value containment. Integer ID ranges overlap, so a name match is preferred, otherwise the *smallest* containing table, and only type-compatible columns are compared.
+- **Outliers** are warnings, not errors (robust log-scale z-score, see above). Columns where most values are identical (MAD = 0) get no outlier rule, since their spread can't be estimated.
 
 ## Project layout
 
@@ -130,6 +137,7 @@ sentinel/
   profile.py     SQL column profiling, primary-key inference
   heuristics.py  rule proposals from profiles
   discovery.py   cross-column / cross-table constraint discovery
+  stats.py       the shared statistics: tolerance test, chance test, rounding units, outlier cutoff
   guard.py       read-only SQL guard (sqlglot)
   rules.py       Rule model, tester, runner, quality score, YAML I/O
   agent.py       ADK rule_author → rule_reviewer pipeline and its tools
@@ -148,7 +156,7 @@ tests/                   32 tests (no network or API key needed)
 pytest -q
 ```
 
-The tests cover the chance test (real rules pass, coincidences and small-sample flukes fail, the Chernoff bound is a valid upper bound), dirty-data robustness (1.2% broken rows per issue type), composite keys with duplicate tracing, skewed-but-valid allowed values, the SQL guard, constraint discovery (rediscovering basketball identities and finding nothing in independent random columns), primary- and foreign-key inference, full profile-level recall with zero false positives, full recall with the reference rules, the rule tester (rejecting unsafe SQL, rules missing the primary key, and over-strict rules), the agent tools (save, test, drop, no shadowing of heuristic rules, hidden tables blocked), the agent pipeline structure, and CSV loading.
+The tests cover the statistics (real rules pass, coincidences and small-sample flukes fail, the Chernoff bound is a valid upper bound on exact binomial tails, recorded-unit detection), dirty-data robustness (1.2% broken rows per issue type), composite keys with duplicate tracing, skewed-but-valid allowed values, the SQL guard, constraint discovery (rediscovering basketball identities and finding nothing in independent random columns), primary- and foreign-key inference, full profile-level recall with zero false positives, full recall with the reference rules, the rule tester (rejecting unsafe SQL, rules missing the primary key, and over-strict rules), the agent tools (save, test, drop, no shadowing of heuristic rules, hidden tables blocked), the agent pipeline structure, and CSV loading.
 
 ## Next steps
 
