@@ -13,14 +13,35 @@ on clean data:
     equality     child.x = parent.x    (same-named attribute copied from the parent)
 
 A candidate is accepted if at most 1% of rows break it. If 1-5% break it (dirty data),
-it must also be far stronger than chance: its violation rate must be under CHANCE_RATIO
-times the rate seen when one side is randomly shuffled. That chance test is what lets the
-threshold be loose enough for dirty data without inventing coincidental "rules".
+it must also beat chance, judged against c, the violation rate when one side is randomly
+shuffled (re-paired):
+
+  Mixture model. Suppose a share pi of rows follow the rule (never violate it) and the rest
+  behave like random pairs (violate at rate c). Then the expected violation rate is
+  r = (1 - pi) * c, so d = r / c estimates the share of rows that do NOT follow the rule.
+  (1 - d is a chance-corrected strength, the same idea as Cohen's kappa.)
+
+  Effect size: d <= 1/2. If more than half the rows don't follow a pattern, "a rule with
+  mostly bad data" and "no rule" can't be told apart (50% is the breakdown point of any
+  robust estimate), so the rule must explain a majority of rows.
+
+  Significance: a pattern can look strong by luck on few rows. Under "no rule", violations
+  are Binomial(n, c). The p-value P(X <= k) is bounded with the Chernoff bound
+  exp(-n * KL(r || c)) and must be below ALPHA, a Bonferroni-style level for the tens of
+  candidates a typical run tests (0.05 / 50).
+
+Calibration (11 demo and stress datasets, 132 candidates): real rules in the 1-5% zone had
+d = 0.01-0.50 at 1.2% planted errors. The only coincidental pattern that reached the zone
+(refund <= unit_price, true only for single-item orders) had d = 0.63-0.96 on every dataset,
+so 1/2 rejects it with margin. Real rules at 2.5% errors can reach d = 0.77 and are still
+missed: from (r, c) alone they look like that coincidence, and missing a rule is cheaper
+than inventing one.
 """
 
 from __future__ import annotations
 
 import itertools
+import math
 import os
 import re
 
@@ -32,7 +53,8 @@ from sentinel.rules import Rule
 
 STRICT_RATE = 0.01        # an invariant broken by <= 1% of rows is accepted outright
 HOLD_RATE = 0.95          # between 1% and 5% broken, it must also beat chance:
-CHANCE_RATIO = 0.25       # break at most 1/4 as often as it would for randomly paired values
+MAX_RANDOM_SHARE = 0.5    # and d = r / c (share of rows that look random) must be at most 1/2
+ALPHA = 0.001             # and r must be significantly below c (Chernoff bound on the binomial p-value)
 MIN_SUPPORT = 30          # and be checkable on at least this many rows
 SAMPLE_ROWS = 200_000     # NumPy search sample for arithmetic identities
 MONEY = re.compile(r"(price|total|amount|cost|refund|fee|paid|revenue|subtotal|tax|balance|charge)", re.I)
@@ -83,11 +105,25 @@ def _chance_rate(con, base_from: str, a_expr: str, b_expr: str, op: str, where: 
     return con.execute(sql).fetchone()[0] or 0.0
 
 
-def _strong(rate: float, chance_fn) -> bool:
-    """Accept if rarely broken; if broken more often (dirty data), require it to be far stronger than chance."""
+def _p_below_chance(k_rate: float, n: int, c: float) -> float:
+    """Upper bound on P(X <= n*k_rate) for X ~ Binomial(n, c): exp(-n * KL(k_rate || c))."""
+    if k_rate >= c:
+        return 1.0
+    q = k_rate
+    kl = (q * math.log(q / c) if q > 0 else 0.0) + (1 - q) * math.log((1 - q) / (1 - c))
+    return math.exp(-n * kl)
+
+
+def _strong(rate: float, n: int, chance_fn) -> bool:
+    """Accept if rarely broken; if broken more often (dirty data), require it to clearly beat chance."""
     if rate <= STRICT_RATE:
         return True
-    return rate <= 1 - HOLD_RATE and rate <= CHANCE_RATIO * chance_fn()
+    if rate > 1 - HOLD_RATE:
+        return False
+    c = chance_fn()
+    if c <= 0:
+        return False
+    return rate / c <= MAX_RANDOM_SHARE and _p_below_chance(rate, n, c) <= ALPHA
 
 
 def _sel(pk: str | None, *cols: str) -> str:
@@ -114,7 +150,7 @@ def discover(con: duckdb.DuckDBPyConnection, profiles: dict[str, TableProfile],
             n, rate = _violation_rate(con, f"SELECT count(*) FROM {T} WHERE {A} IS NOT NULL AND {B} IS NOT NULL",
                                       f"SELECT count(*) FROM {T} WHERE {A} > {B}{tol}")
             # skip a <= b if b <= a also holds (the columns are equal): equality isn't an order
-            if rate <= 1 - HOLD_RATE and _strong(rate, lambda: _chance_rate(con, f"FROM {T}", A, B, f"A > B{tol}")):
+            if rate <= 1 - HOLD_RATE and _strong(rate, n, lambda: _chance_rate(con, f"FROM {T}", A, B, f"A > B{tol}")):
                 same = con.execute(f"SELECT avg(CASE WHEN {A} = {B} THEN 1.0 ELSE 0 END) FROM {T} "
                                    f"WHERE {A} IS NOT NULL AND {B} IS NOT NULL").fetchone()[0] or 0
                 if same > 0.9:
@@ -224,7 +260,7 @@ def discover(con: duckdb.DuckDBPyConnection, profiles: dict[str, TableProfile],
             for pt in [x.name for x in ptp.columns if x.is_temporal]:
                 n, rate = _violation_rate(con, f"SELECT count(*) {join} WHERE c.{_q(ct)} IS NOT NULL AND p.{_q(pt)} IS NOT NULL",
                                           f"SELECT count(*) {join} WHERE c.{_q(ct)} < p.{_q(pt)}")
-                if rate <= 1 - HOLD_RATE and _strong(rate, lambda: _chance_rate(con, join, f"c.{_q(ct)}", f"p.{_q(pt)}", "A < B")):
+                if rate <= 1 - HOLD_RATE and _strong(rate, n, lambda: _chance_rate(con, join, f"c.{_q(ct)}", f"p.{_q(pt)}", "A < B")):
                     rules.append(Rule(f"{child}_{ct}_after_{parent}_{pt}_via_{col}", child,
                                       f"SELECT {sel_pk}c.{_q(ct)}, p.{_q(pt)} AS {parent}_{pt} {join} WHERE c.{_q(ct)} < p.{_q(pt)}",
                                       f"{child}.{ct} is not before {parent}.{pt} (via {col})", "error", "discovered",
@@ -234,7 +270,7 @@ def discover(con: duckdb.DuckDBPyConnection, profiles: dict[str, TableProfile],
             X = _q(x)
             n, rate = _violation_rate(con, f"SELECT count(*) {join} WHERE c.{X} IS NOT NULL AND p.{X} IS NOT NULL",
                                       f"SELECT count(*) {join} WHERE c.{X} <> p.{X}")
-            if rate <= 1 - HOLD_RATE and _strong(rate, lambda: _chance_rate(con, join, f"c.{X}", f"p.{X}", "A <> B")):
+            if rate <= 1 - HOLD_RATE and _strong(rate, n, lambda: _chance_rate(con, join, f"c.{X}", f"p.{X}", "A <> B")):
                 rules.append(Rule(f"{child}_{x}_matches_{parent}_via_{col}", child,
                                   f"SELECT {sel_pk}c.{X}, p.{X} AS {parent}_{x} {join} WHERE c.{X} <> p.{X}",
                                   f"{child}.{x} equals {parent}.{x} (via {col})", "error", "discovered",

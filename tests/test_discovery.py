@@ -48,3 +48,23 @@ def test_no_rules_on_independent_random_columns():
     con.unregister("df")
     profs = profile.profile_all(con)
     assert discovery.discover(con, profs, heuristics.propose(con, profs)) == []
+
+
+def test_chance_gate_math():
+    from sentinel.discovery import _p_below_chance, _strong
+    # tier 1: rarely broken is accepted outright
+    assert _strong(0.005, 1000, lambda: 0.01)
+    # over the 5% cap: rejected without computing chance
+    assert not _strong(0.06, 10_000, lambda: 1 / 0)
+    # real rule in dirty data: 3% broken, 48% broken when shuffled (d = 0.06)
+    assert _strong(0.03, 12_000, lambda: 0.48)
+    # coincidence: breaks about as often as random pairs (d = 0.8)
+    assert not _strong(0.03, 12_000, lambda: 0.0375)
+    # strong-looking ratio but too few rows to be sure: 1 violation in 40 rows vs chance 10%
+    assert _p_below_chance(1 / 40, 40, 0.10) > 0.001
+    assert not _strong(1 / 40, 40, lambda: 0.10)
+    # Chernoff bound is a valid upper bound on the exact binomial tail
+    from math import comb
+    n, c, k = 200, 0.1, 8
+    exact = sum(comb(n, i) * c**i * (1 - c) ** (n - i) for i in range(k + 1))
+    assert exact <= _p_below_chance(k / n, n, c)
