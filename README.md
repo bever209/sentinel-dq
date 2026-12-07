@@ -45,17 +45,24 @@ Discovery reached 100% cross-column recall with 0 false positives on **5 freshly
 
 ### Stress test: dirtier data
 
-Real tables are often dirtier than 1%. Fixed "holds for 99% of rows" thresholds collapse once errors pass that level, so discovery uses two tiers. A pattern broken by ≤ 1% of rows is accepted. One broken by 1–5% must also beat a **shuffle test**: it must break at most ¼ as often as it would if one side were randomly re-paired. That lets the threshold be loose without inventing coincidental rules. Allowed values are found by the largest frequency drop (plus case-folding, so `COMPLETE` vs `completed` is caught) instead of a fixed share.
+Real tables are often dirtier than 1%. Fixed "holds for 99% of rows" thresholds collapse once errors pass that level, so discovery uses two tiers. A pattern broken by ≤ 1% of rows is accepted. One broken by 1–5% must also clearly beat chance, where chance `c` is how often it breaks after one column is randomly shuffled:
 
-Same 12,000-order datasets, previous version vs current (false positives were 0 in every run):
+- **Mixture model:** if some rows follow the rule and the rest behave like random pairs, the violation rate is `r = (share not following) × c`. So `d = r / c` estimates the share of rows that don't follow the rule (`1 − d` is a chance-corrected strength, like Cohen's kappa).
+- **Effect size, `d ≤ 1/2`:** if more than half the rows don't follow a pattern, "a rule with mostly bad data" and "no rule" can't be told apart (50% is the breakdown point of robust estimation).
+- **Significance:** under "no rule", violations are Binomial(n, c). The p-value, bounded with a Chernoff bound, must be below 0.001 (0.05 spread over about 50 candidates), so small tables can't produce a rule by luck.
+- **Checked against data:** across 11 generated datasets, real rules in the 1–5% zone had `d` = 0.01–0.50 at 1.2% errors. The one coincidental pattern that reached the zone (`refund ≤ unit_price`, true only for single-item orders) had `d` = 0.63–0.96, so 1/2 rejects it with margin. An earlier fixed cutoff of `d ≤ 1/4` was a guess and rejected real rules.
 
-| Broken rows per issue type | Single-column: before → now | Cross-column: before → now |
+Allowed values are found by the largest frequency drop (plus case-folding, so `COMPLETE` vs `completed` is caught) instead of a fixed share.
+
+Same 12,000-order datasets (5 seeds each), fixed 99% threshold → `d ≤ 1/4` → current version. False positives were 0 in every run:
+
+| Broken rows per issue type | Single-column | Cross-column |
 | --- | --- | --- |
-| 0.5% | 100% → 100% | 100% → 100% |
-| 1.2% (about 20% of orders touched) | 71% → **100%** | 6% → **86%** |
-| 2.5% (about 40% of orders touched) | 29% → **57%** | 6% → **71%** |
+| 0.5% | 100% → 100% → 100% | 100% → 100% → 100% |
+| 1.2% (about 20% of orders touched) | 71% → 100% → 100% | 6% → 86% → **100%** (4 of 5 seeds; 86% on the fifth) |
+| 2.5% (about 40% of orders touched) | 29% → 57% → 57% | 6% → 71% → **86%** |
 
-At 2.5%, what remains missed are issues affecting 6–10% of a table on their own (beyond the 5% tolerance), and `refund ≤ total`, where only about 6% of orders have a refund at all, so 1.2% bad rows is about 20% of the informative ones.
+At 2.5%, what remains missed are issues affecting 6–10% of a table on their own (beyond the 5% tolerance), and `refund ≤ total`: only about 6% of orders have a refund, so 2.5% bad rows means about 40% of the informative rows are bad (`d` ≈ 0.7–0.77), which looks the same as a coincidence.
 
 ### Real data: NBA box scores (zero configuration)
 
@@ -132,7 +139,7 @@ sentinel/
   cli.py         `sentinel` command
 agents/sentinel_agent/   `adk web` entry point
 examples/                hand-written reference business rules
-tests/                   31 tests (no network or API key needed)
+tests/                   32 tests (no network or API key needed)
 ```
 
 ## Testing
@@ -141,7 +148,7 @@ tests/                   31 tests (no network or API key needed)
 pytest -q
 ```
 
-The tests cover dirty-data robustness (1.2% broken rows per issue type), composite keys with duplicate tracing, skewed-but-valid allowed values, the SQL guard, constraint discovery (rediscovering basketball identities and finding nothing in independent random columns), primary- and foreign-key inference, full profile-level recall with zero false positives, full recall with the reference rules, the rule tester (rejecting unsafe SQL, rules missing the primary key, and over-strict rules), the agent tools (save, test, drop, no shadowing of heuristic rules, hidden tables blocked), the agent pipeline structure, and CSV loading.
+The tests cover the chance test (real rules pass, coincidences and small-sample flukes fail, the Chernoff bound is a valid upper bound), dirty-data robustness (1.2% broken rows per issue type), composite keys with duplicate tracing, skewed-but-valid allowed values, the SQL guard, constraint discovery (rediscovering basketball identities and finding nothing in independent random columns), primary- and foreign-key inference, full profile-level recall with zero false positives, full recall with the reference rules, the rule tester (rejecting unsafe SQL, rules missing the primary key, and over-strict rules), the agent tools (save, test, drop, no shadowing of heuristic rules, hidden tables blocked), the agent pipeline structure, and CSV loading.
 
 ## Next steps
 
