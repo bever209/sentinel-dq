@@ -51,20 +51,29 @@ def test_no_rules_on_independent_random_columns():
 
 
 def test_chance_gate_math():
-    from sentinel.discovery import _p_below_chance, _strong
-    # tier 1: rarely broken is accepted outright
-    assert _strong(0.005, 1000, lambda: 0.01)
+    from math import comb
+    from sentinel.discovery import _strong
+    from sentinel.stats import beats_chance, p_below, resolution
+    # rarely broken AND far below chance: accepted
+    assert _strong(0.005, 1000, lambda: 0.3)
+    # rarely broken but chance would break it about as rarely: no evidence (5 vs 10 expected in 1,000 rows)
+    assert not _strong(0.005, 1000, lambda: 0.01)
     # over the 5% cap: rejected without computing chance
     assert not _strong(0.06, 10_000, lambda: 1 / 0)
     # real rule in dirty data: 3% broken, 48% broken when shuffled (d = 0.06)
-    assert _strong(0.03, 12_000, lambda: 0.48)
+    assert beats_chance(0.03, 12_000, 0.48)
     # coincidence: breaks about as often as random pairs (d = 0.8)
-    assert not _strong(0.03, 12_000, lambda: 0.0375)
+    assert not beats_chance(0.03, 12_000, 0.0375)
     # strong-looking ratio but too few rows to be sure: 1 violation in 40 rows vs chance 10%
-    assert _p_below_chance(1 / 40, 40, 0.10) > 0.001
-    assert not _strong(1 / 40, 40, lambda: 0.10)
-    # Chernoff bound is a valid upper bound on the exact binomial tail
-    from math import comb
-    n, c, k = 200, 0.1, 8
-    exact = sum(comb(n, i) * c**i * (1 - c) ** (n - i) for i in range(k + 1))
-    assert exact <= _p_below_chance(k / n, n, c)
+    assert p_below(1 / 40, 40, 0.10) > 0.001 and not beats_chance(1 / 40, 40, 0.10)
+    # zero violations needs enough rows: (1 - c)^n <= 0.001
+    assert not beats_chance(0.0, 20, 0.2) and beats_chance(0.0, 40, 0.2)
+    # the Chernoff bound is a valid upper bound on the exact binomial tail
+    for n, c, k in [(200, 0.1, 8), (50, 0.3, 3), (1000, 0.05, 20)]:
+        exact = sum(comb(n, i) * c**i * (1 - c) ** (n - i) for i in range(k + 1))
+        assert exact <= p_below(k / n, n, c)
+    # recorded unit: cents, integers, tenths (robust to a few dirty values)
+    import numpy as np
+    assert resolution(np.array([19.99, 5.5, 3.0, 100.25])) == 0.01
+    assert resolution(np.array([3.0, 10.0, 41.0])) == 1.0
+    assert resolution(np.array([1.5] * 99 + [1.23456])) == 0.1

@@ -6,16 +6,20 @@ business logic is left to the Gemini rule-author agent (sentinel.agent).
 
 from __future__ import annotations
 
+import math
 import re
 
 import duckdb
 
 from sentinel.profile import EMAIL_RE, TableProfile, _q, key_columns
 from sentinel.rules import Rule
+from sentinel.stats import ALPHA, ERROR_TOLERANCE, MAD_TO_SIGMA, outlier_z, p_below, within_tolerance
 
-NOT_NULL_MAX_RATE = 0.05     # a column that is almost never null should never be null
-MOSTLY_RATE = 0.95           # "almost all rows" for nonneg / format / FK inference
-ACCEPTED_GAP = 4.0           # in a low-cardinality column, values 4x rarer than the rarest common value look like typos
+# Every "almost all rows" threshold is the same epsilon (sentinel.stats.ERROR_TOLERANCE = 5%),
+# tested with sentinel.stats.within_tolerance: a rule is proposed unless its exception rate is
+# significantly above epsilon, whether it checks nulls, signs, formats, keys or typos.
+ACCEPTED_GAP = 4.0           # effect size: a typo is at least 4x rarer than the rarest real value (see _accepted_values)
+CATEGORICAL_MIN_PER_VALUE = 20  # a column is categorical if each value appears 20+ times on average (distinct_ratio < 1/20)
 SIGNED_HINT = re.compile(r"(delta|diff|change|margin|balance|net|lat|lon|offset|score|plus_minus)", re.I)
 
 
@@ -23,10 +27,14 @@ def _accepted_values(counts: list[tuple]) -> list:
     """Split a value histogram (sorted by count, descending) into real values and typos.
 
     Real values are the head of the distribution; typos are a thin tail. Cut at the LARGEST
-    drop between consecutive counts, and only if that drop is big (>= ACCEPTED_GAP x) and the
-    tail below it is small (<= 1 - MOSTLY_RATE of rows), so a skewed but legitimate value
-    (e.g. 'completed' 4x more common than 'shipped') is never mistaken for a typo. Values
-    that are only a case/whitespace variant of a kept value (COMPLETE vs completed) are typos.
+    drop between consecutive counts, and only if
+      - the tail below it is within epsilon (5%) of rows, like every other rule;
+      - the drop is big (>= ACCEPTED_GAP x), so a skewed but legitimate value (e.g. 'completed'
+        4x more common than 'shipped') is not mistaken for a typo;
+      - the drop is not luck: if the head's smallest count m and the tail's largest count t
+        came from equally common values, t ~ Binomial(m + t, 1/2); P(X <= t) must be <= ALPHA.
+        So 20 vs 5 (4x, p ~ 0.008) is not enough evidence, while 232 vs 6 is.
+    Values that are only a case/whitespace variant of a kept value (COMPLETE vs completed) are typos.
     """
     total = sum(n for _, n in counts)
     keep = [v for v, _ in counts]
@@ -34,7 +42,9 @@ def _accepted_values(counts: list[tuple]) -> list:
         ratios = [counts[i - 1][1] / counts[i][1] for i in range(1, len(counts))]
         cut = max(range(len(ratios)), key=lambda i: ratios[i]) + 1
         tail = sum(n for _, n in counts[cut:])
-        if ratios[cut - 1] >= ACCEPTED_GAP and tail <= (1 - MOSTLY_RATE) * total:
+        m, t = counts[cut - 1][1], counts[cut][1]
+        if ratios[cut - 1] >= ACCEPTED_GAP and within_tolerance(tail / total, total) \
+                and p_below(t / (m + t), m + t, 0.5) <= ALPHA:
             keep = keep[:cut]
     norm = {}
     for v in keep:  # keep the most frequent spelling of each case-folded value
@@ -69,25 +79,29 @@ def propose(con: duckdb.DuckDBPyConnection, profiles: dict[str, TableProfile],
                               f"{label} is unique", "error", rationale="primary key" if "+" not in pk else "composite primary key"))
         for c in tp.columns:
             C = _q(c.name)
-            if c.null_rate <= NOT_NULL_MAX_RATE and (c.nulls > 0 or c.name in key_columns(pk) or c.name.endswith("_id")):
+            if within_tolerance(c.null_rate, c.rows) and (c.nulls > 0 or c.name in key_columns(pk) or c.name.endswith("_id")):
                 rules.append(Rule(f"{t}_{c.name}_not_null", t, f"SELECT {_select(pk, c.name)} FROM {T} WHERE {C} IS NULL",
                                   f"{c.name} is never null", "error",
                                   rationale=f"null in only {c.null_rate:.2%} of rows"))
-            if c.is_numeric and c.negative_rate is not None and 0 <= c.negative_rate < 1 - MOSTLY_RATE \
+            if c.is_numeric and c.negative_rate is not None and within_tolerance(c.negative_rate, c.rows - c.nulls) \
                     and not SIGNED_HINT.search(c.name) and not c.name.endswith("_id"):
                 rules.append(Rule(f"{t}_{c.name}_non_negative", t, f"SELECT {_select(pk, c.name)} FROM {T} WHERE {C} < 0",
                                   f"{c.name} is never negative", "error",
                                   rationale=f"negative in only {c.negative_rate:.2%} of rows"))
-            if c.is_numeric and c.p99 and c.p99 > 0 and c.name not in key_columns(pk) and not c.name.endswith("_id"):
-                rules.append(Rule(f"{t}_{c.name}_extreme", t, f"SELECT {_select(pk, c.name)} FROM {T} WHERE {C} > {20 * c.p99:.6g}",
-                                  f"{c.name} is not more than 20x its 99th percentile", "warn",
-                                  rationale=f"p99 = {c.p99:.4g}"))
-            if c.is_text and c.email_like_rate and c.email_like_rate >= 0.9:
+            # outliers on a log scale with a robust (median / MAD) spread: the cutoff z is set so that
+            # n clean values would raise at most 0.05 false warnings in expectation (z = Phi^-1(1 - 0.05/n))
+            if c.is_numeric and c.log_mad and c.positive and c.name not in key_columns(pk) and not c.name.endswith("_id"):
+                z = outlier_z(c.positive)
+                cut = math.exp(c.log_median + z * MAD_TO_SIGMA * c.log_mad)
+                rules.append(Rule(f"{t}_{c.name}_extreme", t, f"SELECT {_select(pk, c.name)} FROM {T} WHERE {C} > {cut:.6g}",
+                                  f"{c.name} is not above {cut:.4g}", "warn",
+                                  rationale=f"{z:.1f} robust standard deviations above the median on a log scale"))
+            if c.is_text and c.email_like_rate and within_tolerance(1 - c.email_like_rate, c.rows - c.nulls):
                 rules.append(Rule(f"{t}_{c.name}_email_format", t,
                                   f"SELECT {_select(pk, c.name)} FROM {T} WHERE {C} IS NOT NULL AND NOT regexp_matches({C}, '{EMAIL_RE}')",
                                   f"{c.name} is a valid email address", "error",
                                   rationale=f"{c.email_like_rate:.1%} of values look like emails"))
-            if c.is_text and 1 < c.distinct <= 20 and c.distinct_ratio < 0.05:
+            if c.is_text and 1 < c.distinct <= 20 and c.distinct_ratio < 1 / CATEGORICAL_MIN_PER_VALUE:
                 counts = sorted(con.execute(f"SELECT {C}, count(*) FROM {T} WHERE {C} IS NOT NULL GROUP BY 1").fetchall(),
                                 key=lambda x: -x[1])
                 accepted = _accepted_values(counts)
@@ -112,7 +126,7 @@ def propose(con: duckdb.DuckDBPyConnection, profiles: dict[str, TableProfile],
                     contained, size = con.execute(
                         f"SELECT avg(CASE WHEN {C} IN (SELECT {_q(pk2)} FROM {_q(t2)}) THEN 1.0 ELSE 0.0 END), "
                         f"(SELECT count(DISTINCT {_q(pk2)}) FROM {_q(t2)}) FROM {T} WHERE {C} IS NOT NULL").fetchone()
-                    if (contained or 0) >= MOSTLY_RATE:
+                    if within_tolerance(1 - (contained or 0), c.rows - c.nulls):
                         cands.append((c.name != pk2, size, t2, pk2, contained))
                 if cands:
                     _, _, t2, pk2, contained = min(cands)
