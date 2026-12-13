@@ -163,5 +163,3 @@ The tests cover the statistics (real rules pass, coincidences and small-sample f
 - A BigQuery connector, and running the agents on Vertex AI Agent Engine.
 - Track rule results over time and alert when a new data load breaks a rule.
 - Let the agent propose fixes (SQL `UPDATE` previews) for a human to approve.
-
-*Built with AI coding tools; correctness is checked by the tests and the measured results above.*
