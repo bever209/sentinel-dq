@@ -45,31 +45,32 @@ Discovery reached 100% cross-column recall with 0 false positives on **5 freshly
 
 ### How Sentinel decides a pattern is a rule
 
-Every threshold comes from two numbers, defined once in [`sentinel/stats.py`](sentinel/stats.py): the error tolerance **ε = 5%** (the most rows a rule may flag) and the false-discovery level **α = 0.001** (0.05 spread over the roughly 50 candidates a run tests).
+Every threshold comes from two numbers, defined once in [`sentinel/stats.py`](sentinel/stats.py): the error tolerance **ε = 10%** (the most rows a rule may flag) and the false-discovery level **α = 0.001** (0.05 spread over the roughly 50 candidates a run tests).
 
-- **Tolerance, tested rather than cut off.** A rule is dropped only if its exception rate is *significantly* above ε (Chernoff bound on the binomial tail, p ≤ α). 150 bad emails out of 2,850 (5.26%) is sampling noise around 5%; 8% is not. The same test is used for not-null, non-negative, email format, foreign keys, the typo tail of allowed values, and discovered patterns.
+- **How ε is chosen (`sentinel calibrate`).** From one column alone, "a required field with 11% bad rows" and "an optional field that is empty 11% of the time" produce identical data, so ε can't be derived from the data being checked; it is a prior on how dirty data gets. It is set by validation, like a regularization constant: on generated datasets with known errors (0.5–2.5% broken rows per issue type), recall rises with ε up to 10% and false positives stay at 0 up to 15%; at 20% a legitimately optional column (`shipped_at`, about 21% empty) starts being called required. The rule is the *smallest* ε that reaches the best recall with zero false positives, i.e. the most conservative value that loses nothing. Held-out seeds and the real NBA data (0 false positives from 5% to 15%) confirm it.
+
+- **Tolerance, tested rather than cut off.** A rule is dropped only if its exception rate is *significantly* above ε (Chernoff bound on the binomial tail, p ≤ α). 300 bad emails out of 2,850 (10.5%) is sampling noise around 10%; 13% is not. The same test is used for not-null, non-negative, email format, foreign keys, the typo tail of allowed values, and discovered patterns.
 - **Beating chance.** For a discovered pattern, `c` is how often it breaks after one column is randomly shuffled. If some rows follow the pattern and the rest behave like random pairs, the violation rate is `r = (share not following) × c`, so `d = r / c` estimates the share of rows that don't follow it (`1 − d` is a chance-corrected strength, like Cohen's kappa).
   - **Effect size, `d ≤ 1/2`:** if more than half the rows don't follow a pattern, "a rule with mostly bad data" and "no rule" can't be told apart (50% is the breakdown point of robust estimation).
   - **Significance:** under "no rule", violations are Binomial(n, c), and the p-value (Chernoff bound) must be ≤ α. For a pattern that random pairs break 20% of the time, 0 violations in 20 rows proves nothing (chance gives that 1% of the time), while 0 in 40 does (0.01%).
-  - **Checked against data:** across 11 generated datasets, real rules had `d` = 0.00–0.50 at 1.2% errors. The one coincidental pattern under the 5% cap (`refund ≤ unit_price`, true only for single-item orders) had `d` = 0.63–0.96, so 1/2 rejects it with margin.
+  - **Checked against data:** across 11 generated datasets, real rules had `d` = 0.00–0.50 at 1.2% errors. The one coincidental pattern under the ε cap (`refund ≤ unit_price`, true only for single-item orders) had `d` = 0.63–0.96, so 1/2 rejects it with margin.
 - **Formulas allow exactly the rounding error the data can have:** half the unit the column is recorded in (±0.005 for cents, ±0.5 for integers), detected from the values.
 - **Category typos** must be at least 4× rarer than the rarest real value *and* that gap must be statistically real: if the two counts came from equally common values, the smaller would follow Binomial(m + t, ½). So 232 vs 6 counts as a gap, but 20 vs 5 doesn't.
 - **Outliers** (warnings) use a robust z-score on a log scale (median and MAD), with the cutoff set so that n clean values would raise at most 0.05 false warnings in expectation: z = Φ⁻¹(1 − 0.05 / n).
 
-What is still a judgment call, not derived: the 4× effect size for typos, the 20% cap on agent-written rules, and the name hints (`plus_minus` is signed, `price` and `total` are money).
+What is still a judgment call, not derived or calibrated: the 4× effect size for typos, the 20% cap on agent-written rules, and the name hints (`plus_minus` is signed, `price` and `total` are money).
 
 ### Stress test: dirtier data
 
-Same 12,000-order datasets (5 seeds each): fixed 99% thresholds → a guessed `d ≤ 1/4` → the current statistics. False positives were 0 in every run:
+Same 12,000-order datasets (5 seeds each): fixed 99% thresholds → a guessed `d ≤ 1/4` → the statistics with ε = 5% → **calibrated ε = 10% (current)**. False positives were 0 in every run:
 
 | Broken rows per issue type | Single-column | Cross-column |
 | --- | --- | --- |
-| 0.5% | 100% → 100% → 100% | 100% → 100% → 100% |
-| 1.2% (about 20% of orders touched) | 71% → 100% → 100% | 6% → 86% → **100%** (4 of 5 seeds; 86% on the fifth) |
-| 2.5% (about 40% of orders touched) | 29% → 57% → **71%** | 6% → 71% → **86%** |
+| 0.5% | 100% → 100% → 100% → 100% | 100% → 100% → 100% → 100% |
+| 1.2% (about 20% of orders touched) | 71% → 100% → 100% → **100%** | 6% → 86% → 100% → **100%** (4 of 5 seeds; 86% on the fifth) |
+| 2.5% (about 40% of orders touched) | 29% → 57% → 71% → **100%** | 6% → 71% → 86% → **86%** |
 
-At 2.5%, what remains missed is beyond what any rule should tolerate:
-- The users table is much smaller than orders, so there 10% of emails are missing and 11% are malformed, well past ε.
+At 2.5%, the calibrated ε now also catches the users table's missing (10%) and malformed (11%) emails, which the 5% tolerance rejected. What remains missed is beyond what any rule should tolerate:
 - `refund ≤ total`: only about 6% of orders have a refund, so 2.5% bad rows means about 40% of the informative rows are bad (`d` ≈ 0.7–0.77), which looks the same as a coincidence.
 
 ### Real data: NBA box scores (zero configuration)
@@ -89,6 +90,7 @@ pip install -e ".[dev]"
 
 sentinel demo                                   # build the demo marketplace
 sentinel evaluate                               # score heuristic + reference rule sets
+sentinel calibrate                              # choose the error tolerance by validation
 sentinel profile data/marketplace.duckdb        # column profiles
 sentinel propose data/marketplace.duckdb        # write rules.yaml (heuristics)
 sentinel check data/marketplace.duckdb          # run rules, write reports/report.md
@@ -138,6 +140,7 @@ sentinel/
   heuristics.py  rule proposals from profiles
   discovery.py   cross-column / cross-table constraint discovery
   stats.py       the shared statistics: tolerance test, chance test, rounding units, outlier cutoff
+  calibrate.py   chooses the error tolerance by validation on generated data (`sentinel calibrate`)
   guard.py       read-only SQL guard (sqlglot)
   rules.py       Rule model, tester, runner, quality score, YAML I/O
   agent.py       ADK rule_author → rule_reviewer pipeline and its tools

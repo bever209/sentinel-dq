@@ -13,7 +13,7 @@ on clean data:
     equality     child.x = parent.x    (same-named attribute copied from the parent)
 
 Every candidate is judged by one test, sentinel.stats.beats_chance: it may break on at most
-epsilon = 5% of rows, the share of rows that look random (d = r / c, with c the violation rate
+epsilon = 10% of rows, the share of rows that look random (d = r / c, with c the violation rate
 after a random shuffle) must be at most 1/2, and a Chernoff bound on the binomial p-value must
 be below 0.001. The one exception is "two foreign keys differ" (buyer <> seller): random pairs
 are almost never equal, so chance can't show it; it comes from the schema (two references to
@@ -23,7 +23,7 @@ Arithmetic identities allow exactly the rounding error the data can have: half t
 target column is recorded in (0.005 for cents, 0.5 for integers), found by sentinel.stats.resolution.
 
 Calibration (11 demo and stress datasets, 132 candidates): real rules had d = 0.00-0.50 at
-1.2% planted errors. The only coincidental pattern under the 5% cap (refund <= unit_price,
+1.2% planted errors. The only coincidental pattern under the epsilon cap (refund <= unit_price,
 true only for single-item orders) had d = 0.63-0.96 on every dataset, so 1/2 rejects it
 with margin. Real rules at 2.5% errors can reach d = 0.77 and are still missed: from (r, c)
 alone they look like that coincidence, and missing a rule is cheaper than inventing one.

@@ -103,6 +103,19 @@ def check(
 
 
 @app.command()
+def calibrate(seeds: int = typer.Option(2, help="Generated datasets per dirt level.")):
+    """Choose the error tolerance (epsilon) by validation on generated data (prints only)."""
+    from sentinel import calibrate as cal, stats
+
+    with console.status("Sweeping epsilon over generated datasets..."):
+        df = cal.sweep(seeds=tuple(range(1, seeds + 1)))
+    eps, tab = cal.choose(df)
+    _table(tab, "Mean single- and cross-column recall, total false-positive rows")
+    console.print(f"Chosen epsilon (smallest with best recall and zero false positives): [bold]{eps:.0%}[/bold] "
+                  f"(currently set: {stats.ERROR_TOLERANCE:.0%})")
+
+
+@app.command()
 def evaluate(
     agent: bool = typer.Option(False, help="Include the Gemini agents (needs GOOGLE_API_KEY)."),
     db: str = DEMO_DB,

@@ -2,13 +2,25 @@
 
 Two numbers set every threshold in Sentinel:
 
-  ERROR_TOLERANCE (epsilon = 5%)  the largest share of rows a rule may flag and still be
+  ERROR_TOLERANCE (epsilon = 10%) the largest share of rows a rule may flag and still be
                                   called a rule. The same epsilon is used for not-null,
                                   non-negative, email format, foreign keys, the typo tail of
                                   allowed values, and discovered patterns.
   ALPHA (0.001)                   the false-discovery level for one candidate rule: 0.05
                                   spread over the ~50 candidates a typical run tests
                                   (Bonferroni).
+
+Why epsilon is calibrated rather than derived. From one column's counts alone, "a required
+field with 11% bad rows" and "an optional field that is empty 11% of the time" produce exactly
+the same data, so no test on that column can tell them apart (the two are not identifiable).
+Epsilon is therefore a prior on how dirty data gets, and it is set the way a regularization
+constant is: by validation (`sentinel calibrate`). On generated datasets with known errors
+(0.5% to 2.5% broken rows per issue type), recall rises with epsilon up to 10% and false
+positives stay at zero up to 15%; at 20% an optional column (shipped_at, about 21% empty)
+starts being called required. The rule: take the SMALLEST epsilon that reaches the best
+validation recall with zero false positives, i.e. the most conservative value that loses
+nothing (the same idea as the one-standard-error rule). Held-out seeds and real NBA box
+scores (0 false positives from 5% to 15%) confirm the choice.
 
 Contamination model. A pattern is judged against chance: c is how often it breaks when one
 side is randomly re-paired (shuffled). If a share pi of rows follow the pattern and the rest
@@ -30,7 +42,7 @@ from statistics import NormalDist
 
 import numpy as np
 
-ERROR_TOLERANCE = 0.05
+ERROR_TOLERANCE = 0.10   # calibrated: see the module docstring and sentinel.calibrate
 ALPHA = 0.001
 MAX_RANDOM_SHARE = 0.5
 MAD_TO_SIGMA = 1.4826        # MAD * 1.4826 estimates sigma for normal data
@@ -68,8 +80,8 @@ def within_tolerance(rate: float, n: int) -> bool:
     """Is an observed exception rate consistent with at most epsilon?
 
     Every "almost all rows" check uses this instead of a hard cutoff. A rule is rejected only
-    when its exception rate is significantly above epsilon (p <= ALPHA), so 150 bad values in
-    2,850 (5.26%) passes as sampling noise around 5%, while 8% in the same table does not.
+    when its exception rate is significantly above epsilon (p <= ALPHA), so 300 bad values in
+    2,850 (10.5%) passes as sampling noise around 10%, while 13% in the same table does not.
     """
     return rate <= ERROR_TOLERANCE or p_above(rate, n, ERROR_TOLERANCE) > ALPHA
 

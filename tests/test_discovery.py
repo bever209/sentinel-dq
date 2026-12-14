@@ -58,8 +58,8 @@ def test_chance_gate_math():
     assert _strong(0.005, 1000, lambda: 0.3)
     # rarely broken but chance would break it about as rarely: no evidence (5 vs 10 expected in 1,000 rows)
     assert not _strong(0.005, 1000, lambda: 0.01)
-    # over the 5% cap: rejected without computing chance
-    assert not _strong(0.06, 10_000, lambda: 1 / 0)
+    # significantly over the epsilon cap: rejected without computing chance
+    assert not _strong(0.13, 10_000, lambda: 1 / 0)
     # real rule in dirty data: 3% broken, 48% broken when shuffled (d = 0.06)
     assert beats_chance(0.03, 12_000, 0.48)
     # coincidence: breaks about as often as random pairs (d = 0.8)
