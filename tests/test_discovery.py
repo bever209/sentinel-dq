@@ -13,7 +13,7 @@ def test_discovery_catches_cross_column_issues_without_false_positives(con, prof
     assert "orders_seller_id_matches_listings_via_listing_id" in names
     s = evaluate.score(con, heur + found, profiles)
     assert s["recall_business"] == 1.0
-    assert s["recall_semantic"] == 0.0        # conditional rules are left to the agents
+    assert s["recall_semantic"] == 1.0        # conditional rules (status = v implies P) are now discovered too
     assert s["false_positive_rows"] == 0
 
 

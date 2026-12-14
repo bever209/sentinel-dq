@@ -11,6 +11,7 @@ on clean data:
   across a foreign key child.f -> parent.pk (single-column or composite)
     temporal     child.t >= parent.t   (a child event can't precede its parent)
     equality     child.x = parent.x    (same-named attribute copied from the parent)
+  conditional  S = v implies P(y)   (a cancelled order has no ship date; a win has a positive margin)
     sum          SUM(child.y) = w * parent.y for a small integer w (team points = sum of player points;
                  player plus-minus sums to 5x the team margin), allowing the rounding of the k summed values
 
@@ -230,6 +231,9 @@ def discover(con: duckdb.DuckDBPyConnection, profiles: dict[str, TableProfile],
                                   f"{c} = {label}", "error", "discovered",
                                   f"exact linear identity found by least squares; holds for {1 - r_lin:.2%} of sampled rows"))
 
+        # ---- conditional rules: S = v implies P(y) (a single-row denial constraint with a constant) ----
+        rules += _conditional_rules(con, t, tp)
+
         # ---- two foreign keys into the same parent are never equal ----
         my_fks = [(col, parent) for (child, col, parent, _) in fks if child == t]
         for (c1, p1), (c2, p2) in itertools.combinations(my_fks, 2):
@@ -364,3 +368,83 @@ def _composite_links(con: duckdb.DuckDBPyConnection, profiles: dict[str, TablePr
             if n and within_tolerance(1 - found / n, n):
                 out.append((child, pk, parent, pk))
     return out
+
+
+def _conditional_rules(con: duckdb.DuckDBPyConnection, t: str, tp: TableProfile) -> list[Rule]:
+    """Rules of the form "when S = v, then P(y)", e.g. a cancelled order has no ship date.
+
+    As a denial constraint: for all rows, NOT (S = v AND NOT P(y)), with S a categorical column, v one of
+    its values, and P one of: y IS NULL, y IS NOT NULL, y = 0, y > 0, y < 0. The pattern must be specific
+    to v: judged by the same test as every other pattern, with the chance baseline c = how often P fails on
+    rows where S is NOT v. If P holds everywhere (c near 0) it isn't conditional (a global rule covers it).
+    """
+    out: list[Rule] = []
+    pk = key_columns(tp.primary_key)
+    T = _q(t)
+    sel_pk = ", ".join(_q(k) for k in pk)
+    cats = [c for c in tp.columns if c.name not in pk and 1 < c.distinct <= 20 and c.null_rate == 0
+            and (c.is_text or c.dtype.upper().startswith("BOOL"))]
+    for s_col in cats:
+        S = _q(s_col.name)
+        values = [v for v, n in con.execute(f"SELECT {S}, count(*) FROM {T} GROUP BY 1").fetchall()]
+        for y in tp.columns:
+            if y.name in pk or y.name == s_col.name:
+                continue
+            Y = _q(y.name)
+            props = [("is null", f"{Y} IS NULL"), ("is not null", f"{Y} IS NOT NULL")]
+            if y.is_numeric:
+                props += [("= 0", f"{Y} = 0"), ("> 0", f"{Y} > 0"), ("< 0", f"{Y} < 0")]
+            for label, P in props:
+                # per value of S: rows, and how many fail P; computed for all values in one query
+                rows = con.execute(f"SELECT {S}, count(*), count(*) FILTER (WHERE NOT coalesce({P}, FALSE)) "
+                                   f"FROM {T} GROUP BY 1").fetchall()
+                total_n = sum(r[1] for r in rows)
+                total_bad = sum(r[2] for r in rows)
+                for v, n_v, bad_v in rows:
+                    stats.count_test("chance")
+                    n_rest, bad_rest = total_n - n_v, total_bad - bad_v
+                    if n_v == 0 or n_rest == 0:
+                        continue
+                    r, c = bad_v / n_v, bad_rest / n_rest
+                    if not (within_tolerance(r, n_v) and beats_chance(r, n_v, c)):
+                        continue
+                    lit = "'" + str(v).replace("'", "''") + "'" if isinstance(v, str) else str(v).upper()
+                    # errors are scattered at random; if the rows breaking the rule pile up in one category of
+                    # another column, they follow a reason (dorm empty for Teachers College students) and the
+                    # "rule" is a side effect of that structure, not a data invariant
+                    others = [g.name for g in cats if g.name != s_col.name]
+                    if bad_v and _depends(con, T, f"{S} = {lit}", f"NOT coalesce({P}, FALSE)", others):
+                        continue
+                    out.append(Rule(
+                        f"{t}_{s_col.name}_{re.sub(r'[^a-z0-9]+', '_', str(v).lower())}_implies_{y.name}_"
+                        f"{label.replace(' ', '_').replace('>', 'pos').replace('<', 'neg').replace('=', 'zero')}", t,
+                        f"SELECT {sel_pk}, {S}, {Y} FROM {T} WHERE {S} = {lit} AND NOT coalesce({P}, FALSE)",
+                        f"when {s_col.name} = {v}, {y.name} {label}", "error", "discovered",
+                        f"holds for {1 - r:.2%} of {n_v:,} rows with {s_col.name} = {v}, vs {1 - c:.2%} elsewhere"))
+    return out
+
+
+def _depends(con: duckdb.DuckDBPyConnection, T: str, where: str, bad: str, cats: list[str]) -> bool:
+    """Do the rows matching `bad` (within `where`) depend on another categorical column?
+
+    Under independence, the bad rows in a category with n_g rows follow Binomial(n_g, p), p = the overall
+    bad rate. A category significantly off (Chernoff bound, Bonferroni over every category cell tested,
+    at the run's tolerance level) means the bad rows follow that column.
+    """
+    if not cats:
+        return False
+    n, k = con.execute(f"SELECT count(*), count(*) FILTER (WHERE {bad}) FROM {T} WHERE {where}").fetchone()
+    if not n or not k:
+        return False
+    p = k / n
+    cells = []
+    for g in cats:
+        cells += con.execute(f"SELECT count(*), count(*) FILTER (WHERE {bad}) FROM {T} WHERE {where} GROUP BY {_q(g)}").fetchall()
+    m = max(len(cells), 1)
+    for n_g, k_g in cells:
+        if n_g:
+            q = k_g / n_g
+            pv = stats.p_below(q, n_g, p) if q < p else stats.p_above(q, n_g, p)
+            if pv * m <= stats.TOL_ALPHA:
+                return True
+    return False

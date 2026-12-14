@@ -33,15 +33,15 @@ profile → heuristics → constraint discovery → sentinel_pipeline (ADK Seque
 | Rule set | Rules | Recall | Single-column (84) | Cross-column/table (84) | Conditional (36) | False-positive rows |
 | --- | --- | --- | --- | --- | --- | --- |
 | Heuristics only | 37 | 41% | **100%** | 0% | 0% | 0 |
-| + constraint discovery | 50 | 82% | 100% | **100%** | 0% | 0 |
+| + constraint discovery | 60 | **100%** | 100% | **100%** | **100%** | 0 |
 | + hand-written reference rules | 47 | 100% | 100% | 100% | 100% | 0 |
 | + Gemini agents | not benchmarked yet (needs a Gemini key: `sentinel evaluate --agent`) | | | | | |
 
 - **Single-column issues:** missing and malformed emails, duplicate orders, negative prices, orphan buyers, invalid statuses, future dates.
 - **Cross-column/table issues** (all found by discovery, none by heuristics): `total ≠ quantity × unit_price`, shipped before ordered, refund > total, buyer = seller, order seller ≠ listing seller, order before the listing existed, order before the buyer signed up.
-- **Conditional issues** (the agents' job): a cancelled order with a ship date, a refund on an order not marked refunded, a completed order that never shipped. These depend on what a status *means*, which pattern search can't express.
+- **Conditional issues:** a cancelled order with a ship date, a refund on an order not marked refunded, a completed order that never shipped. These were first left to the agents; conditional-rule discovery (`when status = v, P(column)`, judged by the same chance test, with violations required to be scattered rather than following another column) now finds all three deterministically: `when status = cancelled, shipped_at is null`, `when status = completed, shipped_at is not null`, `when status = completed, refund_amount = 0`. The agents remain for rules that need knowledge beyond the data's own patterns.
 
-Discovery reached 100% cross-column recall with 0 false positives on **5 freshly generated datasets (seeds 1–5)**, not just the default one.
+Discovery reached 100% cross-column and conditional recall with 0 false positives on **5 freshly generated datasets (seeds 1–5)**, not just the default one.
 
 ### Extended demo: the newer heuristics
 
@@ -126,6 +126,27 @@ What changed:
 - **Tried and removed:** low-side outlier warnings. On real data the low tail of small counts isn't log-normal, and they raised 4,598 false warnings (players with 1–2 minutes).
 
 Demo, stress-test and clean-NBA results are unchanged by these additions.
+
+## What kinds of rules Sentinel can find (formally)
+
+Data rules can be written in one language from database theory, **denial constraints** (Chu, Ilyas & Papotti, 2013): a rule says that no k rows satisfy a conjunction of predicates,
+
+  ∀ t₁…tₖ : ¬( p₁ ∧ … ∧ pₘ ),  each pᵢ of the form tᵢ.A op tⱼ.B or tᵢ.A op c,  op ∈ {=, ≠, <, ≤, >, ≥},
+
+extended here with `IS NULL`, pattern membership, arithmetic terms, aggregates over linked rows, and inclusion dependencies (∀t ∃s, i.e. foreign keys). Keys, functional dependencies, check constraints, order dependencies and conditional rules are all special cases. Discovering *all* denial constraints is exponential in the number of predicates (any subset of them can form a rule), so no tool searches the whole space; Sentinel searches the bounded classes below **exhaustively** (every candidate in a class is enumerated and tested), and each accepted rule passes the same statistical tests, with the run's family-wise error at most 5%. So within each class: **complete** (a rule of that form that holds in the data is found) and **sound up to 5% family-wise error** (the chance that a run accepts even one rule by luck).
+
+| Rows (k) | Class (formal form) | Searched by | Bounds of the search | Not covered (gaps) |
+| --- | --- | --- | --- | --- |
+| 1 row, 1 column | domain: `t.A IS NOT NULL`, `t.A ≥ 0`, `l ≤ t.A ≤ u`, `t.A ∈ S`, `t.A ∈ L(format)`, `t.A ∈ ℤ·unit`, `t.A ≤ now`, `t.A ∉ placeholders` | heuristics | all columns; sets of ≤ 20 values; one exact format containing digits; ranges from meaning (percent, rate, age); placeholder lists | formats that are a union of shapes, text length bounds, numeric domains that are a union of intervals |
+| 1 row, 2 columns | `t.A ≤ t.B`, `t.A ≠ t.B` | discovery | all pairs of related numeric columns (shared stem or both money) and all timestamp pairs; ≠ for two keys into one table | ≤ between unrelated-named numeric columns; equality `t.A = t.B` within a row |
+| 1 row, arithmetic | `t.C = t.A ⊕ t.B` (⊕ ∈ {+, ×}); `t.C = Σ wᵢ t.Aᵢ` | discovery | all triples; integer weights \|w\| ≤ 5, 3–5 terms, by trimmed least squares | decimal coefficients (a tax rate), ratios, non-linear forms |
+| 1 row, with a constant | conditional: `t.S = v → P(t.Y)`, P ∈ {null, not null, = 0, > 0, < 0} | discovery | every categorical column (≤ 20 values) × value × column × P | conditions on numeric ranges, two-part conditions, `P = (Y ∈ set)` |
+| 2 rows, one table | keys: `t₁.K = t₂.K → t₁ = t₂`; duplicate content | heuristics | primary and composite keys; identifying columns (email, username, phone, code); content duplicates under a surrogate key | functional dependencies `A → B`, and constraints within a group of rows (both teams of one game) |
+| 2 rows, two tables | inclusion `∀c ∃p: c.F = p.K`; `c.t ≥ p.t`; `c.x = p.x` | heuristics, discovery | single-column and composite links; every timestamp pair and same-named column across each link | comparisons between differently named columns across a link |
+| many rows | aggregate: `Σ child.y {=, ≤, ≥} w · parent.y` | discovery | same-named numeric columns across each link; integer w ≤ 5; exact, then one-sided, then within rounding | counts (players per game), averages, differently named columns |
+| any | rules that need outside knowledge | agents | Gemini, every rule re-tested | measured once a Gemini key is available |
+
+**Why functional dependencies aren't searched.** An approximate dependency like `player_id → team` holds for about 95% of rows, and the exceptions (traded players) are legitimate. From the data alone that is indistinguishable from a true dependency with 5% bad rows (the same identifiability limit as for nulls), and the sum check already catches the cases that matter (Denver's minutes). The two theoretical limits that shape every class are this **identifiability** limit (a pattern's exceptions can be errors or legitimate, and the data alone can't always tell) and the **½ breakdown point** (if more than half the rows break a pattern, "a rule with mostly bad rows" and "no rule" can't be told apart by any method). Sentinel handles the first with the dependency checks (errors are scattered; legitimate exceptions follow another column) and the second with the `d ≤ ½` test.
 
 ## Quick start
 
