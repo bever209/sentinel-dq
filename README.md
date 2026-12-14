@@ -10,7 +10,7 @@
 
 Most data-quality tools need someone to hand-write every check. Sentinel uses three layers, each catching what the one before can't:
 
-1. **Profiler + heuristics (deterministic):** column statistics produce rules for nulls, unique keys, non-negative values, formats, allowed values, foreign keys, future dates and extreme outliers.
+1. **Profiler + heuristics (deterministic):** column statistics produce rules for nulls (skipping columns whose emptiness depends on another column), unique keys and natural keys, non-negative values, email and learned formats (phone, zip, codes), placeholders standing in for missing values (`N/A`, `9999`, `1970-01-01`), whole numbers, bounded ranges (percent, rate, age), allowed values, foreign keys (including composite), future dates, stray spaces, duplicate records and extreme outliers.
 2. **Constraint discovery (deterministic):** searches the data for invariants that span columns and tables, including sums of child rows (team totals = sum of player stats): `a ≤ b` orderings, arithmetic identities (`total = quantity × unit_price`, and integer-weighted linear formulas found by least squares), child events that can't precede their parent, attributes copied from a parent row, and two foreign keys that must differ.
 3. **Rule-author agent (Gemini via Google ADK):** explores the tables and writes the rules that depend on what values *mean*, such as what each order status implies about shipping and refunds. It tests every rule against the data before saving it.
 4. **Rule-reviewer agent:** re-reads the saved rules and drops any that are redundant or likely to flag legitimate rows.
@@ -32,9 +32,9 @@ profile → heuristics → constraint discovery → sentinel_pipeline (ADK Seque
 
 | Rule set | Rules | Recall | Single-column (84) | Cross-column/table (84) | Conditional (36) | False-positive rows |
 | --- | --- | --- | --- | --- | --- | --- |
-| Heuristics only | 30 | 41% | **100%** | 0% | 0% | 0 |
-| + constraint discovery | 43 | 82% | 100% | **100%** | 0% | 0 |
-| + hand-written reference rules | 40 | 100% | 100% | 100% | 100% | 0 |
+| Heuristics only | 37 | 41% | **100%** | 0% | 0% | 0 |
+| + constraint discovery | 50 | 82% | 100% | **100%** | 0% | 0 |
+| + hand-written reference rules | 47 | 100% | 100% | 100% | 100% | 0 |
 | + Gemini agents | not benchmarked yet (needs a Gemini key: `sentinel evaluate --agent`) | | | | | |
 
 - **Single-column issues:** missing and malformed emails, duplicate orders, negative prices, orphan buyers, invalid statuses, future dates.
@@ -42,6 +42,25 @@ profile → heuristics → constraint discovery → sentinel_pipeline (ADK Seque
 - **Conditional issues** (the agents' job): a cancelled order with a ship date, a refund on an order not marked refunded, a completed order that never shipped. These depend on what a status *means*, which pattern search can't express.
 
 Discovery reached 100% cross-column recall with 0 false positives on **5 freshly generated datasets (seeds 1–5)**, not just the default one.
+
+### Extended demo: the newer heuristics
+
+The original demo only plants issue types the first heuristics were built for, so the newer recipes are measured on an **extended demo** (`demo_data.generate(..., extended=True)`) that adds columns and 10 more issue types, 12 each, using a separate random stream so the original demo is unchanged:
+
+| Issue (12 planted each) | Caught by | Recall |
+| --- | --- | --- |
+| phone not in `999-999-9999` | learned format | 100% |
+| phone is `N/A` / `none` / `-` | placeholder | 100% |
+| two accounts share an email (both counted) | natural key `email is unique` | 100% |
+| age above 130 | range (an age is bounded) | 100% |
+| display name with stray spaces | trimmed (warning) | 100% |
+| listing dated `1970-01-01` | placeholder date | 100% |
+| listing priced `9999` | placeholder number | 100% |
+| listing priced `0.01` | low-side outlier, continuous values only (warning) | 100% |
+| listing entered twice under a new id | duplicate content (warning) | 100% |
+| order quantity `2.5` (total adjusted to match) | whole number | 100% |
+
+On the default seed and seeds 1–5: **132/132 caught, the original issue types still at 100%, 0 false-positive rows.** The extended demo also has a `dorm` column that is legitimately empty for some Teachers College students (5–8% of users). Without the dependency check, Sentinel proposed "dorm is never null" and flagged 49 legitimate rows; with it, no rule is proposed on any seed.
 
 ### How Sentinel decides a pattern is a rule
 
@@ -83,7 +102,7 @@ At 2.5%, the calibrated ε now also catches the users table's missing (10%) and 
 Run on 104,640 real NBA player box scores and 4,920 games (exported from [Courtside AI](https://github.com/bever209/courtside-ai)), with no setup, Sentinel:
 
 - inferred the primary key of `games`, the **composite key `game_id + player_id`** of `box_scores`, and the foreign key `box_scores.game_id → games.game_id`, all on its own;
-- proposed 45 heuristic rules, correctly skipping the non-negative rule for `plus_minus`, a signed stat;
+- proposed 60 heuristic rules, correctly skipping the non-negative rule for `plus_minus`, a signed stat;
 - **rediscovered basketball's scoring rules from the data alone:** `pts = 2*fgm + fg3m + ftm`, `reb = oreb + dreb`, `fgm ≤ fga`, `fg3m ≤ fg3a`, `ftm ≤ fta`, `fg3m ≤ fgm`. These are the same checks hand-written in Courtside's StatGuard;
 - raised **0 false positives** across 109,560 rows, in about 4 seconds.
 
@@ -152,10 +171,15 @@ Each rule returns the **violating rows, including the primary key**, so every fa
 ## How the heuristics avoid false alarms
 
 - **Not null, non-negative, email format, foreign keys:** proposed only when the exceptions are within ε (see above). Non-negative is never proposed for signed-looking names (`plus_minus`, `delta`, `margin`, ...).
+- **Required vs. optional:** random errors are spread evenly, while a field that is empty by design depends on another column (no ship date on pending orders). Before proposing "never null", the null rate in each category of the table's categorical columns is tested against the overall rate (binomial, Chernoff bound, Bonferroni over the categories, at the run's level). If any category differs significantly, the column is treated as optional and no rule is proposed.
+- **Formats** are learned, not listed: when one exact format containing digits (`999-999-9999`, `99999`, `AAA-9999`) covers all but ε of a text column with many distinct values, values that break it are flagged.
+- **Placeholders** (`N/A`, `null`, `none`, `-`, `unknown`, `9999`, `-999`, `1900-01-01`, `1970-01-01`, ...) are flagged only where they actually occur and are rare; numeric ones only when far outside the column's range (10× its 99th percentile) or negative in a mostly non-negative column.
+- **Whole numbers** are judged on nonzero values (a refund column that is 0 on most orders is not "whole").
+- **Natural keys** (email, username, phone, sku, code, ...) are checked for duplicates; **duplicate records** (same content under a different key) only for tables with a single surrogate key and a nearly unique column such as a timestamp, since with a composite key like `game_id + player_id` the same stat line in two games is legitimate.
 - **Allowed values** only for text columns with at most 20 values, each appearing 20+ times on average. The cut is at the largest frequency drop, with the 4× and significance tests above, so a skewed but legitimate value is never called a typo. Case and whitespace variants of a kept value are typos.
 - **Primary keys:** `<table>_id` / `id` / a unique `*_id` column, otherwise a **composite key** of two columns that are unique together.
 - **Foreign keys** by value containment. Integer ID ranges overlap, so a name match is preferred, otherwise the *smallest* containing table, and only type-compatible columns are compared.
-- **Outliers** are warnings, not errors (robust log-scale z-score, see above). Columns where most values are identical (MAD = 0) get no outlier rule, since their spread can't be estimated.
+- **Outliers** are warnings, not errors (robust log-scale z-score, see above). The low side is checked only for continuous values recorded in fractions (prices): for counts near zero (NBA minutes) the low tail isn't log-normal and a low-side test raised thousands of false warnings. Columns where most values are identical (MAD = 0) get no outlier rule, since their spread can't be estimated.
 
 ## Project layout
 
@@ -177,7 +201,7 @@ sentinel/
   cli.py         `sentinel` command
 agents/sentinel_agent/   `adk web` entry point
 examples/                hand-written reference business rules
-tests/                   37 tests (no network or API key needed)
+tests/                   39 tests (no network or API key needed)
 ```
 
 ## Testing

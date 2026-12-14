@@ -46,3 +46,25 @@ def test_csv_sources(tmp_path, con):
     con.execute(f"COPY (SELECT * FROM users) TO '{tmp_path / 'users.csv'}' (HEADER)")
     c2 = source.open_source([str(tmp_path / "users.csv")])
     assert source.user_tables(c2) == ["users"]
+
+
+def test_extended_demo_new_recipes_catch_everything_with_no_false_positives(tmp_path):
+    from sentinel import demo_data, evaluate, pipeline, profile, source
+    p = str(tmp_path / "ext.duckdb")
+    demo_data.write(p, seed=3, extended=True)
+    con = source.open_source(p)
+    profs = profile.profile_all(con)
+    h, d, _ = pipeline.find_rules(con, profs, now_sql="TIMESTAMP '2026-05-01'")
+    s = evaluate.score(con, h + d, profs)
+    new = s["by_issue"][s["by_issue"].issue.isin(demo_data.ISSUES_EXT)]
+    assert (new.caught == new.planted).all(), new
+    assert s["false_positive_rows"] == 0
+    # dorm is legitimately empty for some Teachers College students: no "never null" rule
+    assert not any(r.name == "users_dorm_not_null" for r in h)
+
+
+def test_format_regex_and_placeholders():
+    from sentinel.heuristics import _regex, _shape
+    assert _shape("212-555-0123") == "999-999-9999"
+    import re
+    assert re.fullmatch(_regex("999-999-9999"), "212-555-0123") and not re.fullmatch(_regex("999-999-9999"), "2125550123")

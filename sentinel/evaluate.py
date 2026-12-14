@@ -17,7 +17,10 @@ def score(con: duckdb.DuckDBPyConnection, rule_set: list[R.Rule], profiles: dict
     flagged_err = R.flagged_keys([r for r in results if r.rule.severity == "error"], pks)
 
     rows = []
-    for issue, (table, kind, desc) in demo_data.ISSUES.items():
+    present = set(truth.issue)
+    for issue, (table, kind, desc) in demo_data.ALL_ISSUES.items():
+        if issue not in present and issue in demo_data.ISSUES_EXT:
+            continue  # extended issue types only count on the extended demo
         keys = [(table, k) for k in truth.loc[truth.issue == issue, "pk"]]
         caught = sum(k in flagged_all for k in keys)
         rows.append({"issue": issue, "kind": kind, "planted": len(keys), "caught": caught,

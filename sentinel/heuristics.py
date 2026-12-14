@@ -9,6 +9,8 @@ from __future__ import annotations
 import math
 import re
 
+import numpy as np
+
 import duckdb
 
 from sentinel.profile import EMAIL_RE, TableProfile, _q, key_columns
@@ -59,6 +61,57 @@ def _accepted_values(counts: list[tuple]) -> list:
     return list(norm.values())
 
 
+# Placeholders that stand in for "missing" (compared lower-cased and trimmed). A rule is proposed only
+# for placeholders that actually occur, and only when they are rare (within epsilon).
+PLACEHOLDER_TEXT = ("", "n/a", "na", "null", "none", "nil", "nan", "-", "--", "?", "missing", "tbd", "unknown")
+PLACEHOLDER_NUM = (-999999, -99999, -9999, -999, -99, 999, 9999, 99999, 999999)
+PLACEHOLDER_DATES = ("1900-01-01", "1970-01-01", "9999-12-31")
+KEY_HINT = re.compile(r"(email|user_?name|handle|login|sku|slug|serial|uuid|guid|phone|code)$", re.I)
+RANGE_HINTS = [  # (name pattern, low, high): bounded quantities whose limits come from what the number means
+    (re.compile(r"(pct|percent|percentage)$", re.I), 0, 100),
+    (re.compile(r"(rate|ratio|share|fraction|prob|probability)$", re.I), 0, 1),
+    (re.compile(r"(^|_)age$", re.I), 0, 130),
+]
+
+
+def _regex(shape: str) -> str:
+    """The exact format a shape describes, as a regular expression ('999-99' -> '[0-9]{3}\\-[0-9]{2}')."""
+    out, i = [], 0
+    while i < len(shape):
+        j = i
+        while j < len(shape) and shape[j] == shape[i]:
+            j += 1
+        ch, n = shape[i], j - i
+        cls = {"9": "[0-9]", "a": "[a-z]", "A": "[A-Z]"}.get(ch, re.escape(ch))
+        out.append(cls + (f"{{{n}}}" if n > 1 else ""))
+        i = j
+    return "".join(out)
+
+
+def _null_depends_on_category(con, table: str, col: str, cats: list[str], n_rows: int, nulls: int) -> str | None:
+    """Is a column's missingness tied to another column? Returns that column's name, or None.
+
+    Random errors are spread evenly; a field that is legitimately empty for some kinds of rows
+    (no ship date on pending orders) is not. Under independence, the nulls in a category with n_g rows
+    follow Binomial(n_g, p), p = the overall null rate. A category whose null rate is significantly off
+    (Chernoff bound, Bonferroni over the categories tested, at the run's level) means the nulls depend on it.
+    """
+    if not nulls or not cats:
+        return None
+    p = nulls / n_rows
+    for g in cats:
+        rows = con.execute(f"SELECT count(*), count(*) - count({_q(col)}) FROM {_q(table)} GROUP BY {_q(g)}").fetchall()
+        m = len(rows)
+        for n_g, k_g in rows:
+            if not n_g:
+                continue
+            q = k_g / n_g
+            pv = p_below(q, n_g, p) if q < p else stats.p_above(q, n_g, p)
+            if pv * m * len(cats) <= stats.TOL_ALPHA:
+                return g
+    return None
+
+
 def _shape(v) -> str:
     """The format of a value: digits -> 9, lower-case letters -> a, upper-case -> A ('2024-25' -> '9999-99')."""
     return re.sub(r"[a-z]", "a", re.sub(r"[A-Z]", "A", re.sub(r"[0-9]", "9", str(v))))
@@ -89,9 +142,15 @@ def propose(con: duckdb.DuckDBPyConnection, profiles: dict[str, TableProfile],
             rules.append(Rule(f"{t}_{pk.replace('+', '_')}_unique", t,
                               f"SELECT {keys}, count(*) AS n FROM {T} GROUP BY ALL HAVING count(*) > 1",
                               f"{label} is unique", "error", rationale="primary key" if "+" not in pk else "composite primary key"))
+        cats = [x.name for x in tp.columns if x.name not in key_columns(pk) and 1 < x.distinct <= 20
+                and x.null_rate == 0 and (x.is_text or x.dtype.upper().startswith("BOOL"))]
         for c in tp.columns:
             C = _q(c.name)
-            if within_tolerance(c.null_rate, c.rows) and (c.nulls > 0 or c.name in key_columns(pk) or c.name.endswith("_id")):
+            dep = _null_depends_on_category(con, t, c.name, [g for g in cats if g != c.name], c.rows, c.nulls) \
+                if within_tolerance(c.null_rate, c.rows) and c.nulls > 0 else None
+            if dep:
+                pass  # empty only for some kinds of rows: optional by design, not a data error
+            elif within_tolerance(c.null_rate, c.rows) and (c.nulls > 0 or c.name in key_columns(pk) or c.name.endswith("_id")):
                 rules.append(Rule(f"{t}_{c.name}_not_null", t, f"SELECT {_select(pk, c.name)} FROM {T} WHERE {C} IS NULL",
                                   f"{c.name} is never null", "error",
                                   rationale=f"null in only {c.null_rate:.2%} of rows"))
@@ -149,4 +208,131 @@ def propose(con: duckdb.DuckDBPyConnection, profiles: dict[str, TableProfile],
                                       f"AND {C} NOT IN (SELECT {_q(pk2)} FROM {_q(t2)})",
                                       f"{c.name} references {t2}.{pk2}", "error",
                                       rationale=f"{contained:.1%} of values found in {t2}.{pk2}"))
+            rules += _more_rules(con, t, tp, c)
+        rules += _table_rules(con, t, tp)
     return rules
+
+
+def _more_rules(con: duckdb.DuckDBPyConnection, t: str, tp: TableProfile, c) -> list[Rule]:
+    """Format, placeholder, whole-number, natural-key, range, whitespace and low-outlier recipes.
+
+    Each is proposed only when the data supports it with the same tolerance test as every other rule
+    (exceptions not significantly above epsilon) and, for placeholders, only when they actually occur.
+    """
+    out: list[Rule] = []
+    pk, T, C = tp.primary_key, _q(t), _q(c.name)
+    n = c.rows - c.nulls
+    if n == 0 or c.name in key_columns(pk):
+        return out
+
+    if c.is_text:
+        vals = con.execute(f"SELECT {C} AS v, count(*) AS k FROM {T} WHERE {C} IS NOT NULL GROUP BY 1").fetchall()
+        # format: one exact format containing digits covers (almost) every value, e.g. phone 999-999-9999
+        if not c.email_like_rate or c.email_like_rate < 0.5:
+            shapes: dict[str, int] = {}
+            for v, k in vals:
+                shapes[_shape(v)] = shapes.get(_shape(v), 0) + k
+            top, k_top = max(shapes.items(), key=lambda x: x[1]) if shapes else ("", 0)
+            if "9" in top and len(top) >= 3 and c.distinct > 20 and k_top < n and within_tolerance(1 - k_top / n, n):
+                out.append(Rule(f"{t}_{c.name}_format", t,
+                                f"SELECT {_select(pk, c.name)} FROM {T} WHERE {C} IS NOT NULL AND NOT regexp_full_match({C}, '{_regex(top)}')",
+                                f"{c.name} has the format {top}", "error",
+                                rationale=f"{k_top / n:.1%} of values have this format (9 = digit, a/A = letter)"))
+        # disguised missing values
+        found = [v for v, k in vals if str(v).strip().lower() in PLACEHOLDER_TEXT]
+        k_ph = sum(k for v, k in vals if v in found)
+        if found and within_tolerance(k_ph / n, n):
+            lits = ", ".join("'" + str(v).replace("'", "''") + "'" for v in found)
+            out.append(Rule(f"{t}_{c.name}_no_placeholder", t,
+                            f"SELECT {_select(pk, c.name)} FROM {T} WHERE {C} IN ({lits})",
+                            f"{c.name} has no placeholder for a missing value", "error",
+                            rationale=f"{k_ph} value(s) like {found[0]!r} stand in for missing data"))
+        # leading / trailing spaces
+        k_sp = sum(k for v, k in vals if str(v) != str(v).strip() and str(v).strip())
+        if 0 < k_sp and within_tolerance(k_sp / n, n):
+            out.append(Rule(f"{t}_{c.name}_trimmed", t,
+                            f"SELECT {_select(pk, c.name)} FROM {T} WHERE {C} <> trim({C}) AND trim({C}) <> ''",
+                            f"{c.name} has no leading or trailing spaces", "warn",
+                            rationale=f"{k_sp} value(s) have stray spaces"))
+
+    if c.is_temporal:
+        k_d = con.execute(f"SELECT count(*) FROM {T} WHERE CAST({C} AS DATE) IN ({', '.join(f'DATE {chr(39)}{d}{chr(39)}' for d in PLACEHOLDER_DATES)})").fetchone()[0]
+        if k_d and within_tolerance(k_d / n, n):
+            out.append(Rule(f"{t}_{c.name}_no_placeholder_date", t,
+                            f"SELECT {_select(pk, c.name)} FROM {T} WHERE CAST({C} AS DATE) IN "
+                            f"({', '.join(f'DATE {chr(39)}{d}{chr(39)}' for d in PLACEHOLDER_DATES)})",
+                            f"{c.name} is not a placeholder date ({', '.join(PLACEHOLDER_DATES)})", "error",
+                            rationale=f"{k_d} row(s) use a placeholder date"))
+
+    if c.is_numeric and not c.name.endswith("_id"):
+        # numeric placeholders: repeated 9s / -99s far outside the column's normal range
+        if c.p99 is not None:
+            hits = con.execute(f"SELECT {C}, count(*) FROM {T} WHERE {C} IN ({', '.join(map(str, PLACEHOLDER_NUM))}) GROUP BY 1").fetchall()
+            hits = [(v, k) for v, k in hits if (v > 0 and v >= 10 * max(abs(c.p99), 1)) or (v < 0 and (c.negative_rate or 0) < 0.5)]
+            k_n = sum(k for _, k in hits)
+            if k_n and within_tolerance(k_n / n, n):
+                out.append(Rule(f"{t}_{c.name}_no_placeholder_number", t,
+                                f"SELECT {_select(pk, c.name)} FROM {T} WHERE {C} IN ({', '.join(str(v) for v, _ in hits)})",
+                                f"{c.name} has no placeholder number ({', '.join(str(v) for v, _ in hits)})", "error",
+                                rationale="far outside the column's normal range, a code for missing"))
+        # whole numbers: a decimal-typed column whose NONZERO values are (almost) all whole. Zeros are left out:
+        # a refund column that is 0 on 95% of orders is not "whole numbers" just because 0 is whole.
+        if not c.dtype.upper().startswith(("INT", "BIGINT", "SMALLINT", "TINYINT", "HUGEINT", "UBIGINT", "UINTEGER")):
+            n_nz, k_frac = con.execute(f"SELECT count(*), count(*) FILTER (WHERE {C} <> round({C})) FROM {T} "
+                                       f"WHERE {C} IS NOT NULL AND {C} <> 0").fetchone()
+            if n_nz and k_frac < n_nz and within_tolerance(k_frac / n_nz, n_nz) and c.distinct > 2:
+                out.append(Rule(f"{t}_{c.name}_whole_number", t,
+                                f"SELECT {_select(pk, c.name)} FROM {T} WHERE {C} IS NOT NULL AND {C} <> round({C})",
+                                f"{c.name} is a whole number", "error",
+                                rationale=f"{1 - k_frac / n_nz:.2%} of nonzero values are whole numbers"))
+        # natural ranges from what the number means (percent, rate, age)
+        for pat, lo, hi in RANGE_HINTS:
+            if pat.search(c.name):
+                k_out = con.execute(f"SELECT count(*) FROM {T} WHERE {C} < {lo} OR {C} > {hi}").fetchone()[0]
+                if within_tolerance(k_out / n, n):
+                    out.append(Rule(f"{t}_{c.name}_in_range", t,
+                                    f"SELECT {_select(pk, c.name)} FROM {T} WHERE {C} < {lo} OR {C} > {hi}",
+                                    f"{c.name} is between {lo} and {hi}", "error",
+                                    rationale=f"a {pat.pattern.strip('()$').split('|')[0]} is bounded"))
+                break
+        # low-side outliers, only for continuous values recorded in fractions (counts near zero are not log-normal)
+        if c.log_mad and c.positive and c.distinct > 50:
+            arr = np.asarray(next(iter(con.execute(f"SELECT CAST({C} AS DOUBLE) FROM {T} USING SAMPLE 100000 ROWS").fetchnumpy().values())), dtype=float)
+            if stats.resolution(arr) < 1:
+                z = outlier_z(c.positive)
+                low = math.exp(c.log_median - z * MAD_TO_SIGMA * c.log_mad)
+                out.append(Rule(f"{t}_{c.name}_extreme_low", t, f"SELECT {_select(pk, c.name)} FROM {T} WHERE {C} > 0 AND {C} < {low:.6g}",
+                                f"{c.name} is not below {low:.4g}", "warn",
+                                rationale=f"{z:.1f} robust standard deviations below the median on a log scale"))
+
+    # natural keys: identifying columns (email, username, phone, code...) that are unique apart from errors
+    if (c.is_text or c.dtype.upper().startswith(("INT", "BIGINT"))) and KEY_HINT.search(c.name) and not c.name.endswith("_id"):
+        dup = con.execute(f"SELECT coalesce(sum(k - 1), 0) FROM (SELECT count(*) k FROM {T} WHERE {C} IS NOT NULL GROUP BY {C})").fetchone()[0]
+        if within_tolerance(dup / n, n) and c.distinct_ratio > 0.5:
+            out.append(Rule(f"{t}_{c.name}_unique", t,
+                            f"SELECT {_select(pk, c.name)} FROM {T} WHERE {C} IN "
+                            f"(SELECT {C} FROM {T} WHERE {C} IS NOT NULL GROUP BY {C} HAVING count(*) > 1)",
+                            f"{c.name} is unique", "error",
+                            rationale=f"identifying column; {dup} duplicate value(s)"))
+    return out
+
+
+def _table_rules(con: duckdb.DuckDBPyConnection, t: str, tp: TableProfile) -> list[Rule]:
+    """Rows that are copies of another row except for their key (the same record entered twice)."""
+    pk = key_columns(tp.primary_key)
+    cols = [c.name for c in tp.columns if c.name not in pk]
+    # Only for a single surrogate key (order_id): with a composite natural key (game_id + player_id) the key
+    # itself carries meaning, and the same stat line in two games is legitimate. And only if some content
+    # column is nearly unique (a timestamp), so two genuinely different records can't match by chance.
+    if len(pk) != 1 or len(cols) < 4 or not any(c.distinct_ratio > 0.9 for c in tp.columns if c.name in cols):
+        return []
+    T, cl = _q(t), ", ".join(_q(c) for c in cols)
+    n = tp.rows
+    dup = con.execute(f"SELECT coalesce(sum(k - 1), 0) FROM (SELECT count(*) k FROM {T} GROUP BY {cl})").fetchone()[0]
+    if not dup or not within_tolerance(dup / n, n):
+        return []
+    keys = ", ".join(_q(k) for k in pk)
+    return [Rule(f"{t}_no_duplicate_content", t,
+                 f"SELECT {keys} FROM (SELECT {keys}, count(*) OVER (PARTITION BY {cl}) AS k FROM {T}) WHERE k > 1",
+                 "no two rows are identical apart from their key", "warn",
+                 rationale=f"{dup} row(s) repeat another row's content under a different key")]

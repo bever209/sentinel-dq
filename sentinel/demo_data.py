@@ -47,9 +47,24 @@ ISSUES = {
 
 PK = {"users": "user_id", "listings": "listing_id", "orders": "order_id"}
 
+# Extra issue types for the extended demo (generate(..., extended=True)), aimed at the newer heuristics.
+ISSUES_EXT = {
+    "phone_bad_format": ("users", "profile", "phone not in the 999-999-9999 format"),
+    "phone_placeholder": ("users", "profile", "phone is a placeholder like N/A"),
+    "duplicate_email": ("users", "profile", "two accounts share an email"),
+    "age_out_of_range": ("users", "profile", "age above 130"),
+    "name_stray_spaces": ("users", "profile", "display name with leading/trailing spaces"),
+    "placeholder_date": ("listings", "profile", "listing created_at is a placeholder date (1970-01-01)"),
+    "placeholder_price": ("listings", "profile", "listing price is a placeholder (9999)"),
+    "tiny_price": ("listings", "profile", "listing price implausibly low (0.01)"),
+    "duplicate_listing": ("listings", "profile", "a listing entered twice under a new id"),
+    "fractional_quantity": ("orders", "profile", "order quantity is not a whole number"),
+}
+ALL_ISSUES = {**ISSUES, **ISSUES_EXT}
+
 
 def generate(n_users: int = 800, n_listings: int = 1500, n_orders: int = 3000,
-             per_issue: int = 12, seed: int = 11, today: dt.datetime | None = None):
+             per_issue: int = 12, seed: int = 11, today: dt.datetime | None = None, extended: bool = False):
     rng = np.random.default_rng(seed)
     today = today or dt.datetime(2026, 5, 1)
     start = today - dt.timedelta(days=365)
@@ -171,7 +186,71 @@ def generate(n_users: int = 800, n_listings: int = 1500, n_orders: int = 3000,
         truth.append(("duplicate_order", "orders", int(orders.loc[i, "order_id"])))
 
     truth_df = pd.DataFrame(truth, columns=["issue", "table_name", "pk"])
-    return {"users": users, "listings": listings, "orders": orders}, truth_df
+    tables = {"users": users, "listings": listings, "orders": orders}
+    if extended:
+        tables, truth_df = _extend(tables, truth_df, per_issue, seed)
+    return tables, truth_df
+
+
+def _extend(tables: dict, truth: pd.DataFrame, per_issue: int, seed: int):
+    """Add columns and plant the ISSUES_EXT issues, with a separate random stream so the base data is unchanged.
+
+    New columns: users.phone (999-999-9999), users.display_name, users.age, users.dorm (legitimately empty for
+    some Teachers College students: missing by design, not an error), and orders.quantity as a decimal type.
+    """
+    rng = np.random.default_rng(seed + 10_000)
+    users, listings, orders = (tables[k].copy() for k in ("users", "listings", "orders"))
+    nu = len(users)
+    users["phone"] = [f"{rng.integers(200, 999)}-{rng.integers(200, 999)}-{rng.integers(0, 9999):04d}" for _ in range(nu)]
+    first = ["Alex", "Sam", "Jordan", "Taylor", "Casey", "Riley", "Morgan", "Jamie", "Avery", "Quinn"]
+    users["display_name"] = [f"{rng.choice(first)} {chr(65 + int(rng.integers(26)))}." for _ in range(nu)]
+    users["age"] = rng.integers(18, 31, nu).astype(float)
+    tc = users["school"].eq("Teachers College") & (rng.random(nu) < 0.6)
+    users["dorm"] = np.where(tc, None, rng.choice(["John Jay", "Carman", "Wallach", "Hartley", "Furnald"], nu))
+    orders["quantity"] = orders["quantity"].astype(float)
+
+    taken = {t: set(truth.loc[truth.table_name == t, "pk"]) for t in ("users", "listings", "orders")}
+    rows = []
+
+    def pick(t: str, df: pd.DataFrame) -> int:
+        while True:
+            i = int(rng.integers(len(df)))
+            k = df.loc[i, PK[t]]
+            if k not in taken[t]:
+                taken[t].add(k)
+                return i
+
+    for _ in range(per_issue):
+        i = pick("users", users); users.loc[i, "phone"] = users.loc[i, "phone"].replace("-", "")
+        rows.append(("phone_bad_format", "users", int(users.loc[i, "user_id"])))
+        i = pick("users", users); users.loc[i, "phone"] = str(rng.choice(["N/A", "none", "-"]))
+        rows.append(("phone_placeholder", "users", int(users.loc[i, "user_id"])))
+        i = pick("users", users); j = pick("users", users)
+        users.loc[i, "email"] = users.loc[j, "email"] if users.loc[j, "email"] else f"student{j + 1}@columbia.edu"
+        rows.append(("duplicate_email", "users", int(users.loc[i, "user_id"])))
+        rows.append(("duplicate_email", "users", int(users.loc[j, "user_id"])))  # both accounts share the email
+        i = pick("users", users); users.loc[i, "age"] = float(rng.integers(150, 300))
+        rows.append(("age_out_of_range", "users", int(users.loc[i, "user_id"])))
+        i = pick("users", users); users.loc[i, "display_name"] = " " + users.loc[i, "display_name"] + " "
+        rows.append(("name_stray_spaces", "users", int(users.loc[i, "user_id"])))
+        i = pick("listings", listings); listings.loc[i, "created_at"] = dt.datetime(1970, 1, 1)
+        rows.append(("placeholder_date", "listings", int(listings.loc[i, "listing_id"])))
+        i = pick("listings", listings); listings.loc[i, "price"] = 9999.0
+        rows.append(("placeholder_price", "listings", int(listings.loc[i, "listing_id"])))
+        i = pick("listings", listings); listings.loc[i, "price"] = 0.01
+        rows.append(("tiny_price", "listings", int(listings.loc[i, "listing_id"])))
+        i = pick("orders", orders); orders.loc[i, "quantity"] = 2.5
+        orders.loc[i, "total"] = round(2.5 * orders.loc[i, "unit_price"], 2)
+        rows.append(("fractional_quantity", "orders", int(orders.loc[i, "order_id"])))
+    for _ in range(per_issue):  # copies last, under new ids
+        i = pick("listings", listings)
+        new_id = int(listings["listing_id"].max()) + 1
+        dup = listings.loc[[i]].copy(); dup["listing_id"] = new_id
+        listings = pd.concat([listings, dup], ignore_index=True)
+        taken["listings"].add(new_id)
+        rows.append(("duplicate_listing", "listings", new_id))
+    truth = pd.concat([truth, pd.DataFrame(rows, columns=truth.columns)], ignore_index=True)
+    return {"users": users, "listings": listings, "orders": orders}, truth
 
 
 def write(path: str, seed: int = 11, **kw) -> pd.DataFrame:

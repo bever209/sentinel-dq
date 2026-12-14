@@ -272,7 +272,18 @@ def discover(con: duckdb.DuckDBPyConnection, profiles: dict[str, TableProfile],
                                   f"matches in {1 - rate:.2%} of {n:,} joined rows"))
 
     # ---- sums over a link: SUM(child.y) = w * parent.y ----
-    links = [(child, [col], parent, [ppk]) for child, col, parent, ppk in fks] + _composite_links(con, profiles)
+    composite = _composite_links(con, profiles)
+    # composite foreign keys: every child key combination must exist in the parent (orphan check)
+    for child, ccols, parent, pcols in composite:
+        cpk = key_columns(profiles[child].primary_key)
+        on = " AND ".join(f"p.{_q(b)} = c.{_q(a)}" for a, b in zip(ccols, pcols))
+        sel = ", ".join(f"c.{_q(k)}" for k in dict.fromkeys(cpk + ccols))
+        rules.append(Rule(f"{child}_{'_'.join(ccols)}_fk_{parent}", child,
+                          f"SELECT {sel} FROM {_q(child)} c WHERE " + " AND ".join(f"c.{_q(a)} IS NOT NULL" for a in ccols)
+                          + f" AND NOT EXISTS (SELECT 1 FROM {_q(parent)} p WHERE {on})",
+                          f"({', '.join(ccols)}) references {parent}", "error", "discovered",
+                          "composite foreign key: (nearly) every combination exists in the parent"))
+    links = [(child, [col], parent, [ppk]) for child, col, parent, ppk in fks] + composite
     for child, ccols, parent, pcols in links:
         ctp, ptp = profiles[child], profiles[parent]
         shared = [x for x in _numeric_cols(ptp) if x in set(_numeric_cols(ctp)) and x not in ccols + pcols]
