@@ -21,7 +21,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from sentinel import demo_data, discovery, evaluate, heuristics, profile, source, stats
+from sentinel import demo_data, discovery, evaluate, pipeline, profile, source, stats
 
 GRID = (0.01, 0.02, 0.03, 0.05, 0.08, 0.10, 0.12, 0.15, 0.20, 0.25)
 DATASETS = {
@@ -45,8 +45,8 @@ def sweep(seeds=(1, 2), grid=GRID, now_sql: str = "TIMESTAMP '2026-05-01'") -> p
                     profs = profile.profile_all(con)
                     for eps in grid:
                         stats.ERROR_TOLERANCE = discovery.EPS = eps
-                        h = heuristics.propose(con, profs, now_sql=now_sql)
-                        s = evaluate.score(con, h + discovery.discover(con, profs, h), profs)
+                        h, d, _ = pipeline.find_rules(con, profs, now_sql=now_sql)
+                        s = evaluate.score(con, h + d, profs)
                         rows.append({"dataset": name, "seed": seed, "epsilon": eps,
                                      "recall": s["recall_profile"] * 84 / 168 + s["recall_business"] * 84 / 168,
                                      "false_positive_rows": s["false_positive_rows"]})

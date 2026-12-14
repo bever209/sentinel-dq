@@ -10,7 +10,7 @@ from rich.console import Console
 from rich.markdown import Markdown
 from rich.table import Table
 
-from sentinel import demo_data, discovery, heuristics, profile, rules as R, source
+from sentinel import demo_data, discovery, heuristics, pipeline, profile, rules as R, source
 
 app = typer.Typer(help="Sentinel: an agentic data-quality auditor.", no_args_is_help=True)
 console = Console()
@@ -63,9 +63,9 @@ def propose(
     """Propose rules: profile heuristics, plus agent-written business rules with --agent."""
     con = source.open_source(db)
     profs = profile.profile_all(con)
-    rules = heuristics.propose(con, profs, now_sql=_now(db, as_of))
-    found = discovery.discover(con, profs, rules)
-    console.print(f"Heuristics proposed [bold]{len(rules)}[/bold] rules; constraint discovery found [bold]{len(found)}[/bold] more.")
+    rules, found, m = pipeline.find_rules(con, profs, now_sql=_now(db, as_of))
+    console.print(f"Heuristics proposed [bold]{len(rules)}[/bold] rules; constraint discovery found [bold]{len(found)}[/bold] more "
+                  f"({m['chance']} pattern tests and {m['tol']} tolerance tests, each at 0.05 / count).")
     rules += found
     if agent:
         from sentinel import agent as ag
@@ -129,8 +129,7 @@ def evaluate(
         demo(out=db)
     con = source.open_source(db)
     profs = profile.profile_all(con)
-    heur = heuristics.propose(con, profs, now_sql=DEMO_NOW)
-    disc = discovery.discover(con, profs, heur)
+    heur, disc, _ = pipeline.find_rules(con, profs, now_sql=DEMO_NOW)
     sets = {"heuristics only": heur,
             "heuristics + constraint discovery": heur + disc,
             "heuristics + hand-written reference": heur + R.load("examples/marketplace_business_rules.yaml")}

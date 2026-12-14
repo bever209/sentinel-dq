@@ -40,6 +40,7 @@ import numpy as np
 
 from sentinel.profile import TableProfile, _q, key_columns
 from sentinel.rules import Rule
+from sentinel import stats
 from sentinel.stats import ERROR_TOLERANCE as EPS, beats_chance, resolution, within_tolerance
 
 SAMPLE_ROWS = 200_000     # NumPy search sample for arithmetic identities
@@ -93,6 +94,7 @@ def _chance_rate(con, base_from: str, a_expr: str, b_expr: str, op: str, where: 
 
 def _strong(rate: float, n: int, chance_fn) -> bool:
     """beats_chance, skipping the shuffle query when the pattern already breaks too often."""
+    stats.count_test("chance")
     return within_tolerance(rate, n) and beats_chance(rate, n, chance_fn())
 
 
@@ -121,6 +123,7 @@ def discover(con: duckdb.DuckDBPyConnection, profiles: dict[str, TableProfile],
         pairs = [(a, b, " + 1e-9") for a, b in itertools.permutations(num, 2) if _related(a, b)]
         pairs += [(a, b, "") for a, b in itertools.permutations(temporal, 2)]
         for a, b, tol in pairs:
+            stats.count_test("chance")  # the reverse check (b <= a) below, counted whether or not it runs
             A, B = _q(a), _q(b)
             n, rate = _violation_rate(con, f"SELECT count(*) FROM {T} WHERE {A} IS NOT NULL AND {B} IS NOT NULL",
                                       f"SELECT count(*) FROM {T} WHERE {A} > {B}{tol}")
@@ -146,6 +149,7 @@ def discover(con: duckdb.DuckDBPyConnection, profiles: dict[str, TableProfile],
 
             def judge(pred: np.ndarray, y: np.ndarray, rows: np.ndarray, unit: float) -> tuple[bool, float]:
                 """(accepted, violation rate) for y = pred on `rows`, via beats_chance against shuffled y."""
+                stats.count_test("chance")
                 tol = unit / 2 + 1e-9 * np.abs(y)
                 if not rows.any():
                     return False, 1.0

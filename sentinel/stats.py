@@ -6,9 +6,9 @@ Two numbers set every threshold in Sentinel:
                                   called a rule. The same epsilon is used for not-null,
                                   non-negative, email format, foreign keys, the typo tail of
                                   allowed values, and discovered patterns.
-  ALPHA (0.001)                   the false-discovery level for one candidate rule: 0.05
-                                  spread over the ~50 candidates a typical run tests
-                                  (Bonferroni).
+  ALPHA, TOL_ALPHA                significance levels, set for each run by family-wise error
+                                  control (see run_with_family_control): 0.05 divided by the
+                                  number of tests the run actually performs (Bonferroni).
 
 Why epsilon is calibrated rather than derived. From one column's counts alone, "a required
 field with 11% bad rows" and "an optional field that is empty 11% of the time" produce exactly
@@ -43,7 +43,47 @@ from statistics import NormalDist
 import numpy as np
 
 ERROR_TOLERANCE = 0.10   # calibrated: see the module docstring and sentinel.calibrate
-ALPHA = 0.001
+
+# Significance levels (family-wise error control). Two kinds of mistake, two families of tests:
+#   ALPHA      "is this pattern better than chance?" A false pass INVENTS a rule. Bonferroni over the
+#              m_chance candidate patterns a run tests keeps P(inventing any rule by luck) <= 5%.
+#   TOL_ALPHA  "is this exception rate significantly above epsilon?" A false pass DROPS a valid rule.
+#              Bonferroni over the m_tol tolerance tests keeps P(dropping any valid rule by noise) <= 5%.
+# Bonferroni's inequality, P(any of m events) <= sum of their probabilities = m * (0.05 / m) = 0.05,
+# holds whether or not the tests are independent. 0.05 is the conventional family-wise level (1 run in
+# 20 may contain one mistake); everything else is derived from the run's own test counts.
+# The defaults below (0.05 / 50) apply only when a function is called outside a run.
+FAMILY_ALPHA = 0.05
+ALPHA = FAMILY_ALPHA / 50
+TOL_ALPHA = FAMILY_ALPHA / 50
+_COUNTS: dict | None = None
+
+
+def count_test(kind: str, k: int = 1) -> None:
+    """Record that a run is about to perform k tests of one kind ('chance' or 'tol')."""
+    if _COUNTS is not None:
+        _COUNTS[kind] += k
+
+
+def run_with_family_control(search):
+    """Run a rule search twice: once to count its tests, then with Bonferroni levels for that count.
+
+    search() must be deterministic. Returns (result, {"chance": m_chance, "tol": m_tol}).
+    The counts are structural (one per candidate considered, whether or not it passes), so they do
+    not depend on the levels themselves.
+    """
+    global ALPHA, TOL_ALPHA, _COUNTS
+    saved = ALPHA, TOL_ALPHA
+    try:
+        _COUNTS = {"chance": 0, "tol": 0}
+        search()
+        m = {k: max(v, 1) for k, v in _COUNTS.items()}
+        _COUNTS = None
+        ALPHA, TOL_ALPHA = FAMILY_ALPHA / m["chance"], FAMILY_ALPHA / m["tol"]
+        return search(), m
+    finally:
+        ALPHA, TOL_ALPHA = saved
+        _COUNTS = None
 MAX_RANDOM_SHARE = 0.5
 MAD_TO_SIGMA = 1.4826        # MAD * 1.4826 estimates sigma for normal data
 
@@ -80,10 +120,11 @@ def within_tolerance(rate: float, n: int) -> bool:
     """Is an observed exception rate consistent with at most epsilon?
 
     Every "almost all rows" check uses this instead of a hard cutoff. A rule is rejected only
-    when its exception rate is significantly above epsilon (p <= ALPHA), so 300 bad values in
+    when its exception rate is significantly above epsilon (p <= TOL_ALPHA), so 300 bad values in
     2,850 (10.5%) passes as sampling noise around 10%, while 13% in the same table does not.
     """
-    return rate <= ERROR_TOLERANCE or p_above(rate, n, ERROR_TOLERANCE) > ALPHA
+    count_test("tol")
+    return rate <= ERROR_TOLERANCE or p_above(rate, n, ERROR_TOLERANCE) > TOL_ALPHA
 
 
 def beats_chance(rate: float, n: int, c: float) -> bool:

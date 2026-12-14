@@ -77,3 +77,16 @@ def test_chance_gate_math():
     assert resolution(np.array([19.99, 5.5, 3.0, 100.25])) == 0.01
     assert resolution(np.array([3.0, 10.0, 41.0])) == 1.0
     assert resolution(np.array([1.5] * 99 + [1.23456])) == 0.1
+
+
+def test_family_wise_levels_follow_the_run_and_are_restored(con, profiles):
+    from sentinel import pipeline, stats
+    profs = profiles
+    before = stats.ALPHA, stats.TOL_ALPHA
+    h, d, m = pipeline.find_rules(con, profs)
+    assert m["chance"] > 1 and m["tol"] > 1
+    assert (stats.ALPHA, stats.TOL_ALPHA) == before  # levels are per run, not left behind
+    # the same search under Bonferroni levels for its own counts
+    seen = {}
+    stats.run_with_family_control(lambda: seen.setdefault(len(seen), (stats.ALPHA, stats.TOL_ALPHA)))
+    assert seen[1][0] == stats.FAMILY_ALPHA / 1 and seen[1][1] == stats.FAMILY_ALPHA / 1  # no tests counted -> m = 1

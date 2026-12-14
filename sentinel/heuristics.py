@@ -13,7 +13,8 @@ import duckdb
 
 from sentinel.profile import EMAIL_RE, TableProfile, _q, key_columns
 from sentinel.rules import Rule
-from sentinel.stats import ALPHA, ERROR_TOLERANCE, MAD_TO_SIGMA, outlier_z, p_below, within_tolerance
+from sentinel import stats
+from sentinel.stats import ERROR_TOLERANCE, MAD_TO_SIGMA, outlier_z, p_below, within_tolerance
 
 # Every "almost all rows" threshold is the same epsilon (sentinel.stats.ERROR_TOLERANCE = 10%, calibrated),
 # tested with sentinel.stats.within_tolerance: a rule is proposed unless its exception rate is
@@ -32,19 +33,20 @@ def _accepted_values(counts: list[tuple]) -> list:
       - the drop is big (>= ACCEPTED_GAP x), so a skewed but legitimate value (e.g. 'completed'
         4x more common than 'shipped') is not mistaken for a typo;
       - the drop is not luck: if the head's smallest count m and the tail's largest count t
-        came from equally common values, t ~ Binomial(m + t, 1/2); P(X <= t) must be <= ALPHA.
+        came from equally common values, t ~ Binomial(m + t, 1/2); P(X <= t) must be <= ALPHA (sentinel.stats).
         So 20 vs 5 (4x, p ~ 0.008) is not enough evidence, while 232 vs 6 is.
     Values that are only a case/whitespace variant of a kept value (COMPLETE vs completed) are typos.
     """
     total = sum(n for _, n in counts)
     keep = [v for v, _ in counts]
     if len(counts) > 1:
+        stats.count_test("chance")  # a found gap invents a typo rule, so it is in the chance family
         ratios = [counts[i - 1][1] / counts[i][1] for i in range(1, len(counts))]
         cut = max(range(len(ratios)), key=lambda i: ratios[i]) + 1
         tail = sum(n for _, n in counts[cut:])
         m, t = counts[cut - 1][1], counts[cut][1]
         if ratios[cut - 1] >= ACCEPTED_GAP and within_tolerance(tail / total, total) \
-                and p_below(t / (m + t), m + t, 0.5) <= ALPHA:
+                and p_below(t / (m + t), m + t, 0.5) <= stats.ALPHA:
             keep = keep[:cut]
     norm = {}
     for v in keep:  # keep the most frequent spelling of each case-folded value

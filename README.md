@@ -45,14 +45,16 @@ Discovery reached 100% cross-column recall with 0 false positives on **5 freshly
 
 ### How Sentinel decides a pattern is a rule
 
-Every threshold comes from two numbers, defined once in [`sentinel/stats.py`](sentinel/stats.py): the error tolerance **ε = 10%** (the most rows a rule may flag) and the false-discovery level **α = 0.001** (0.05 spread over the roughly 50 candidates a run tests).
+Every threshold comes from two numbers, defined once in [`sentinel/stats.py`](sentinel/stats.py): the error tolerance **ε = 10%** (the most rows a rule may flag) and a **family-wise error level of 5%**, split by Bonferroni over the tests each run actually performs.
+
+- **How the significance levels are set (family-wise error control).** There are two kinds of mistake. A pattern wrongly judged *better than chance* invents a rule; an exception rate wrongly judged *above ε* drops a valid rule. Each run first counts its tests of each kind, then uses α = 0.05 / count for that kind. By Bonferroni's inequality, P(any mistake of that kind) ≤ count × (0.05 / count) = 5%, whether or not the tests are independent. The demo runs 80 pattern tests (α = 0.000625) and 127 tolerance tests; the NBA data runs about 8,200 of each (α ≈ 0.000006), so a bigger search is held to a stricter bar automatically. 5% is the conventional family-wise level; everything else comes from the run's own counts. Moving from the earlier fixed α = 0.001 changed no result on any dataset.
 
 - **How ε is chosen (`sentinel calibrate`).** From one column alone, "a required field with 11% bad rows" and "an optional field that is empty 11% of the time" produce identical data, so ε can't be derived from the data being checked; it is a prior on how dirty data gets. It is set by validation, like a regularization constant: on generated datasets with known errors (0.5–2.5% broken rows per issue type), recall rises with ε up to 10% and false positives stay at 0 up to 15%; at 20% a legitimately optional column (`shipped_at`, about 21% empty) starts being called required. The rule is the *smallest* ε that reaches the best recall with zero false positives, i.e. the most conservative value that loses nothing. Held-out seeds and the real NBA data (0 false positives from 5% to 15%) confirm it.
 
-- **Tolerance, tested rather than cut off.** A rule is dropped only if its exception rate is *significantly* above ε (Chernoff bound on the binomial tail, p ≤ α). 300 bad emails out of 2,850 (10.5%) is sampling noise around 10%; 13% is not. The same test is used for not-null, non-negative, email format, foreign keys, the typo tail of allowed values, and discovered patterns.
+- **Tolerance, tested rather than cut off.** A rule is dropped only if its exception rate is *significantly* above ε (Chernoff bound on the binomial tail, p below the run's tolerance level). 300 bad emails out of 2,850 (10.5%) is sampling noise around 10%; 13% is not. The same test is used for not-null, non-negative, email format, foreign keys, the typo tail of allowed values, and discovered patterns.
 - **Beating chance.** For a discovered pattern, `c` is how often it breaks after one column is randomly shuffled. If some rows follow the pattern and the rest behave like random pairs, the violation rate is `r = (share not following) × c`, so `d = r / c` estimates the share of rows that don't follow it (`1 − d` is a chance-corrected strength, like Cohen's kappa).
   - **Effect size, `d ≤ 1/2`:** if more than half the rows don't follow a pattern, "a rule with mostly bad data" and "no rule" can't be told apart (50% is the breakdown point of robust estimation).
-  - **Significance:** under "no rule", violations are Binomial(n, c), and the p-value (Chernoff bound) must be ≤ α. For a pattern that random pairs break 20% of the time, 0 violations in 20 rows proves nothing (chance gives that 1% of the time), while 0 in 40 does (0.01%).
+  - **Significance:** under "no rule", violations are Binomial(n, c), and the p-value (Chernoff bound) must be at most the run's α. For a pattern that random pairs break 20% of the time, 0 violations in 20 rows proves nothing (chance gives that 1% of the time), while 0 in 40 does (0.01%).
   - **Checked against data:** across 11 generated datasets, real rules had `d` = 0.00–0.50 at 1.2% errors. The one coincidental pattern under the ε cap (`refund ≤ unit_price`, true only for single-item orders) had `d` = 0.63–0.96, so 1/2 rejects it with margin.
 - **Formulas allow exactly the rounding error the data can have:** half the unit the column is recorded in (±0.005 for cents, ±0.5 for integers), detected from the values.
 - **Category typos** must be at least 4× rarer than the rarest real value *and* that gap must be statistically real: if the two counts came from equally common values, the smaller would follow Binomial(m + t, ½). So 232 vs 6 counts as a gap, but 20 vs 5 doesn't.
@@ -141,6 +143,7 @@ sentinel/
   discovery.py   cross-column / cross-table constraint discovery
   stats.py       the shared statistics: tolerance test, chance test, rounding units, outlier cutoff
   calibrate.py   chooses the error tolerance by validation on generated data (`sentinel calibrate`)
+  pipeline.py    heuristics + discovery under per-run family-wise error control
   guard.py       read-only SQL guard (sqlglot)
   rules.py       Rule model, tester, runner, quality score, YAML I/O
   agent.py       ADK rule_author → rule_reviewer pipeline and its tools
@@ -150,7 +153,7 @@ sentinel/
   cli.py         `sentinel` command
 agents/sentinel_agent/   `adk web` entry point
 examples/                hand-written reference business rules
-tests/                   32 tests (no network or API key needed)
+tests/                   33 tests (no network or API key needed)
 ```
 
 ## Testing
