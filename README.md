@@ -4,7 +4,8 @@
 
 **At a glance**
 
-- **Demo with 204 planted errors:** found 100% of single-column and cross-column errors with 0 false positives, using no hand-written rules.
+- **Demo with 204 planted errors:** found all of them (single-column, cross-column and conditional) with 0 false positives, using no hand-written rules and no AI.
+- **Real dirty NBA data:** caught the live-feed errors a hand-written checker found (a game logged at 168 minutes, 31 plus-minus mismatches) with 0 false positives.
 - **Real NBA data, zero setup:** inferred keys and rediscovered basketball's scoring rules (`pts = 2*fgm + fg3m + ftm`, `reb = oreb + dreb`) with 0 false positives across 109K rows in about 4 seconds.
 - **Agents with guardrails:** Gemini agents (Google ADK) write business-logic rules, and a rule is saved only if it is valid read-only SQL that returns the primary key and passes the same calibrated error tolerance as every other rule.
 
