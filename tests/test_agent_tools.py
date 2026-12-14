@@ -55,7 +55,7 @@ def test_agent_pipeline_structure():
 
 
 def test_agent_rules_use_the_calibrated_tolerance(con):
-    # a rule flagging about 16% of orders used to pass the old 20% cap; it is significantly above epsilon (12.9%)
+    # a rule flagging about 16% of orders used to pass the old 20% cap; it is significantly above epsilon (10%)
     t = R.test_rule(con, R.Rule("x", "orders", "SELECT order_id FROM orders WHERE quantity >= 3"), "order_id")
     assert 0.11 < t.rate < 0.2 and not t.ok and "too strict" in t.reason
     # every hand-written reference rule still passes

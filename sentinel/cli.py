@@ -114,8 +114,10 @@ def calibrate(seeds: int = typer.Option(2, help="Generated datasets per dirt lev
     with console.status("Finding the exact feasible band by bisection..."):
         low, high, best = cal.band(seeds=s)
     console.print(f"Feasible band (best recall {best:.1%}, zero false positives): [{low:.1%}, {high:.1%})")
-    console.print(f"Max-margin choice sqrt(low x high) = [bold]{cal.max_margin(low, high):.1%}[/bold], "
-                  f"{cal.max_margin(low, high) / low:.2f}x from each edge (currently set: {stats.ERROR_TOLERANCE:.1%})")
+    eps = stats.ERROR_TOLERANCE
+    inside = "inside" if low <= eps < high else "OUTSIDE"
+    console.print(f"Configured epsilon: [bold]{eps:.1%}[/bold] ({inside} the band); "
+                  f"max-margin alternative sqrt(low x high) = {cal.max_margin(low, high):.1%}")
 
 
 @app.command()

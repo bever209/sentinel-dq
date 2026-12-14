@@ -2,7 +2,7 @@
 
 Two numbers set every threshold in Sentinel:
 
-  ERROR_TOLERANCE (epsilon = 12.9%) the largest share of rows a rule may flag and still be
+  ERROR_TOLERANCE (epsilon = 10%)   the largest share of rows a rule may flag and still be
                                   called a rule. The same epsilon is used for not-null,
                                   non-negative, email format, foreign keys, the typo tail of
                                   allowed values, and discovered patterns.
@@ -21,10 +21,11 @@ type, plus a demo with a legitimately optional column):
      fully correct decisions (best recall, zero false positives). Below 8.9% a real rule is dropped
      (the dirtiest users table has 11% malformed emails); from 18.7% an optional column (shipped_at,
      about 21% empty) is called required. Held-out seeds give the same band ([8.9%, 18.4%)).
-  2. Choice inside the band, with no free constant: the maximum-margin point, equally far from both
-     failure edges in ratio terms, i.e. the geometric mean sqrt(8.9% x 18.7%) = 12.9%. It survives
-     data 1.45x dirtier than validation before dropping a real rule, and optional columns 1.45x
-     cleaner before inventing one.
+  2. The value used is a round baseline inside that band, 10%: there is provably no universal
+     percentage (see above), and the only hard mathematical limit is the 50% breakdown point, above
+     which "a rule with mostly bad rows" and "no rule" can't be told apart by any method. 10% sits
+     well under that limit and inside the validated band (1.12x above its lower edge, 1.87x below
+     its upper edge); the band's geometric middle, 12.9%, gives identical results.
   3. Real NBA box scores: 0 false positives anywhere from 5% to 15%.
 
 Contamination model. A pattern is judged against chance: c is how often it breaks when one
@@ -47,7 +48,7 @@ from statistics import NormalDist
 
 import numpy as np
 
-ERROR_TOLERANCE = 0.129  # calibrated: max-margin point of the feasible band, see above and sentinel.calibrate
+ERROR_TOLERANCE = 0.10   # baseline inside the validated band [8.9%, 18.7%); see above and sentinel.calibrate
 
 # Significance levels (family-wise error control). Two kinds of mistake, two families of tests:
 #   ALPHA      "is this pattern better than chance?" A false pass INVENTS a rule. Bonferroni over the
@@ -134,8 +135,8 @@ def within_tolerance(rate: float, n: int, alpha: float | None = None) -> bool:
     """Is an observed exception rate consistent with at most epsilon?
 
     Every "almost all rows" check uses this instead of a hard cutoff. A rule is rejected only
-    when its exception rate is significantly above epsilon (p <= TOL_ALPHA), so 380 bad values in
-    2,850 (13.3%) passes as sampling noise around 12.9%, while 16% in the same table does not.
+    when its exception rate is significantly above epsilon (p <= TOL_ALPHA), so 300 bad values in
+    2,850 (10.5%) passes as sampling noise around 10%, while 13% in the same table does not.
     """
     count_test("tol")
     return rate <= ERROR_TOLERANCE or p_above(rate, n, ERROR_TOLERANCE) > (TOL_ALPHA if alpha is None else alpha)

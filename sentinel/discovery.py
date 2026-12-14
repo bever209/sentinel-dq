@@ -13,7 +13,7 @@ on clean data:
     equality     child.x = parent.x    (same-named attribute copied from the parent)
 
 Every candidate is judged by one test, sentinel.stats.beats_chance: it may break on at most
-epsilon = 12.9% of rows, the share of rows that look random (d = r / c, with c the violation rate
+epsilon = 10% of rows, the share of rows that look random (d = r / c, with c the violation rate
 after a random shuffle) must be at most 1/2, and a Chernoff bound on the binomial p-value must
 be at most the run's significance level (0.05 / number of pattern tests). The one exception is "two foreign keys differ" (buyer <> seller): random pairs
 are almost never equal, so chance can't show it; it comes from the schema (two references to

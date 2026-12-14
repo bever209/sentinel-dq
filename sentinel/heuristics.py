@@ -16,7 +16,7 @@ from sentinel.rules import Rule
 from sentinel import stats
 from sentinel.stats import ERROR_TOLERANCE, MAD_TO_SIGMA, outlier_z, p_below, within_tolerance
 
-# Every "almost all rows" threshold is the same epsilon (sentinel.stats.ERROR_TOLERANCE = 12.9%, calibrated),
+# Every "almost all rows" threshold is the same epsilon (sentinel.stats.ERROR_TOLERANCE = 10%, a validated baseline),
 # tested with sentinel.stats.within_tolerance: a rule is proposed unless its exception rate is
 # significantly above epsilon, whether it checks nulls, signs, formats, keys or typos.
 ACCEPTED_GAP = 4.0           # effect size: a typo is at least 4x rarer than the rarest real value (see _accepted_values)
@@ -29,7 +29,7 @@ def _accepted_values(counts: list[tuple]) -> list:
 
     Real values are the head of the distribution; typos are a thin tail. Cut at the LARGEST
     drop between consecutive counts, and only if
-      - the tail below it is within epsilon (12.9%) of rows, like every other rule;
+      - the tail below it is within epsilon (10%) of rows, like every other rule;
       - the drop is big (>= ACCEPTED_GAP x), so a skewed but legitimate value (e.g. 'completed'
         4x more common than 'shipped') is not mistaken for a typo;
       - the drop is not luck: if the head's smallest count m and the tail's largest count t

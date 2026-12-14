@@ -9,8 +9,8 @@ chosen by validation, like a regularization constant:
   2. For each candidate epsilon, run heuristics + constraint discovery and score recall and
      false-positive rows against the planted ground truth.
   3. Find, by bisection, the feasible band [low, high): every epsilon in it gives the best recall with
-     zero false positives. Choose its maximum-margin point, the geometric mean sqrt(low * high),
-     which is equally far (in ratio terms) from dropping a real rule and from inventing one.
+     zero false positives. The configured epsilon (a 10% baseline) should sit inside it; the band's
+     geometric middle sqrt(low * high) is printed as the max-margin alternative.
 
 Run with `sentinel calibrate`; it prints the table and the choice and changes no files.
 """
