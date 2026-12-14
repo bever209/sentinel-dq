@@ -8,7 +8,9 @@
 
 The agents only touch the data through the tools below: read-only SQL (sqlglot
 guard), a rule tester, and a rule store. A rule is only saved if it parses, runs,
-returns the primary key, and is violated by fewer than 20% of rows.
+returns the primary key, and flags no more rows than any other rule may: not significantly more
+than epsilon (10%, calibrated). Each test in a session gets level sentinel.stats.spending_alpha(i),
+so the whole session's family-wise error stays at or below 5% however many rules are tried.
 """
 
 from __future__ import annotations
@@ -20,7 +22,7 @@ from dataclasses import asdict
 import duckdb
 from google.adk.agents import Agent, SequentialAgent
 
-from sentinel import config, guard
+from sentinel import config, guard, stats
 from sentinel.profile import TableProfile
 from sentinel.rules import Rule, test_rule
 from sentinel.source import user_tables
@@ -36,6 +38,12 @@ class Workspace:
         self.existing = existing or []
         self.saved: dict[str, Rule] = {}
         self.log: list[dict] = []
+        self.n_tests = 0
+
+    def test(self, rule: Rule, pk: str | None):
+        """test_rule at the next level of the session's alpha-spending sequence."""
+        self.n_tests += 1
+        return test_rule(self.con, rule, pk, alpha=stats.spending_alpha(self.n_tests))
 
 
 _WS: Workspace | None = None
@@ -110,7 +118,7 @@ def check_rule(table: str, sql: str) -> dict:
     """
     ws = _ws()
     pk = ws.profiles[table].primary_key if table in ws.profiles else None
-    return asdict(test_rule(ws.con, Rule("candidate", table, sql), pk))
+    return asdict(ws.test(Rule("candidate", table, sql), pk))
 
 
 def save_rule(name: str, table: str, sql: str, description: str, rationale: str, severity: str = "error") -> dict:
@@ -130,7 +138,7 @@ def save_rule(name: str, table: str, sql: str, description: str, rationale: str,
         return {"saved": False, "reason": "a heuristic rule with this name already exists"}
     rule = Rule(name, table, sql, description, severity if severity in ("error", "warn") else "error", "agent", rationale)
     pk = ws.profiles[table].primary_key if table in ws.profiles else None
-    t = test_rule(ws.con, rule, pk)
+    t = ws.test(rule, pk)
     ws.log.append({"action": "save", "name": name, "ok": t.ok, "reason": t.reason, "violations": t.violations})
     if not t.ok:
         return {"saved": False, "reason": t.reason}

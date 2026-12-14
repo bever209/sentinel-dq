@@ -17,8 +17,11 @@ import yaml
 from sentinel import guard
 from sentinel.profile import key_columns
 from sentinel.source import user_tables
+from sentinel.stats import ERROR_TOLERANCE, within_tolerance
 
-MAX_VIOLATION_RATE = 0.2  # a "rule" broken by >20% of rows is probably wrong, not the data
+# A rule may flag at most epsilon of its table's rows (sentinel.stats.ERROR_TOLERANCE, calibrated),
+# tested for significance like every other rule: the same standard for agent-written rules as for
+# heuristic and discovered ones.
 
 
 @dataclass
@@ -42,8 +45,12 @@ class RuleTest:
 
 
 def test_rule(con: duckdb.DuckDBPyConnection, rule: Rule, pk: str | None,
-              max_rate: float = MAX_VIOLATION_RATE) -> RuleTest:
-    """Check a candidate rule: safe, runs, returns the primary key, and isn't absurdly strict."""
+              alpha: float | None = None) -> RuleTest:
+    """Check a candidate rule: safe, runs, returns the primary key, and flags no more rows than a rule may.
+
+    The last check is sentinel.stats.within_tolerance: the violation rate must not be significantly above
+    epsilon (at level `alpha`; agent sessions pass a per-test level from sentinel.stats.spending_alpha).
+    """
     tables = set(user_tables(con))
     if rule.table not in tables:
         return RuleTest(False, f"unknown table {rule.table}")
@@ -60,8 +67,9 @@ def test_rule(con: duckdb.DuckDBPyConnection, rule: Rule, pk: str | None,
     total = con.execute(f'SELECT count(*) FROM "{rule.table}"').fetchone()[0]
     rate = len(df) / total if total else 0.0
     sample = df.head(5).astype(str).to_dict(orient="records")
-    if rate > max_rate:
-        return RuleTest(False, f"{rate:.0%} of rows violate it; too strict or wrong", len(df), rate, sample)
+    if not within_tolerance(rate, total, alpha):
+        return RuleTest(False, f"{rate:.1%} of rows violate it, significantly more than the {ERROR_TOLERANCE:.0%} a rule "
+                               "may flag; too strict or wrong", len(df), rate, sample)
     return RuleTest(True, "", len(df), rate, sample)
 
 

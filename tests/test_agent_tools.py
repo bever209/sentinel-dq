@@ -52,3 +52,19 @@ def test_agent_pipeline_structure():
     author_tools = {f.__name__ for f in p.sub_agents[0].tools}
     assert {"check_rule", "save_rule", "run_sql"} <= author_tools
     assert "drop_rule" not in author_tools
+
+
+def test_agent_rules_use_the_calibrated_tolerance(con):
+    # a rule flagging about 15% of orders used to pass the old 20% cap; it is far above epsilon (10%)
+    t = R.test_rule(con, R.Rule("x", "orders", "SELECT order_id FROM orders WHERE quantity >= 3"), "order_id")
+    assert 0.11 < t.rate < 0.2 and not t.ok and "too strict" in t.reason
+    # every hand-written reference rule still passes
+    for r in R.load("examples/marketplace_business_rules.yaml"):
+        assert R.test_rule(con, r, "order_id" if r.table == "orders" else None).ok, r.name
+
+
+def test_alpha_spending_never_exceeds_the_family_level():
+    import math
+    from sentinel import stats
+    assert sum(stats.spending_alpha(i) for i in range(1, 100_000)) < stats.FAMILY_ALPHA
+    assert math.isclose(stats.spending_alpha(1), 0.05 * 6 / math.pi ** 2)

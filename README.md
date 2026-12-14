@@ -6,7 +6,7 @@
 
 - **Demo with 204 planted errors:** found 100% of single-column and cross-column errors with 0 false positives, using no hand-written rules.
 - **Real NBA data, zero setup:** inferred keys and rediscovered basketball's scoring rules (`pts = 2*fgm + fg3m + ftm`, `reb = oreb + dreb`) with 0 false positives across 109K rows in about 4 seconds.
-- **Agents with guardrails:** Gemini agents (Google ADK) write business-logic rules, and a rule is saved only if it is valid read-only SQL that returns the primary key and flags under 20% of rows.
+- **Agents with guardrails:** Gemini agents (Google ADK) write business-logic rules, and a rule is saved only if it is valid read-only SQL that returns the primary key and passes the same calibrated error tolerance as every other rule.
 
 Most data-quality tools need someone to hand-write every check. Sentinel uses three layers, each catching what the one before can't:
 
@@ -22,7 +22,7 @@ profile → heuristics → constraint discovery → sentinel_pipeline (ADK Seque
  └─ rule_reviewer  list_saved_rules · check_rule · run_sql · drop_rule
 ```
 
-**Guardrails.** Agents only reach the data through tools. All SQL passes a `sqlglot` guard: a single read-only `SELECT` over the dataset's own tables, with no file-reading functions and no hidden tables. A rule is saved only if it **parses, runs, returns the table's primary key, and is violated by fewer than 20% of rows**. A rule broken by most rows is probably wrong, not the data.
+**Guardrails.** Agents only reach the data through tools. All SQL passes a `sqlglot` guard: a single read-only `SELECT` over the dataset's own tables, with no file-reading functions and no hidden tables. A rule is saved only if it **parses, runs, returns the table's primary key, and flags no more rows than any rule may**: not significantly more than ε = 10% (the calibrated tolerance below). A rule broken by many rows is probably wrong, not the data. Since an agent's number of attempts isn't known in advance, its i-th test uses level 0.05 · 6 / (π² i²); these add up to at most 0.05 because Σ 1/i² = π²/6, so a whole session keeps the 5% family-wise error. (This replaced a fixed 20% cap, which was about 7× looser than any real rule needed: the hand-written reference rules flag 0.4–2.9% of rows even in the dirtiest data.)
 
 ## Results
 
@@ -60,7 +60,7 @@ Every threshold comes from two numbers, defined once in [`sentinel/stats.py`](se
 - **Category typos** must be at least 4× rarer than the rarest real value *and* that gap must be statistically real: if the two counts came from equally common values, the smaller would follow Binomial(m + t, ½). So 232 vs 6 counts as a gap, but 20 vs 5 doesn't.
 - **Outliers** (warnings) use a robust z-score on a log scale (median and MAD), with the cutoff set so that n clean values would raise at most 0.05 false warnings in expectation: z = Φ⁻¹(1 − 0.05 / n).
 
-What is still a judgment call, not derived or calibrated: the 4× effect size for typos, the 20% cap on agent-written rules, and the name hints (`plus_minus` is signed, `price` and `total` are money).
+What is still a judgment call, not derived or calibrated: the 4× effect size for typos and the name hints (`plus_minus` is signed, `price` and `total` are money).
 
 ### Stress test: dirtier data
 
@@ -153,7 +153,7 @@ sentinel/
   cli.py         `sentinel` command
 agents/sentinel_agent/   `adk web` entry point
 examples/                hand-written reference business rules
-tests/                   33 tests (no network or API key needed)
+tests/                   35 tests (no network or API key needed)
 ```
 
 ## Testing
@@ -162,7 +162,7 @@ tests/                   33 tests (no network or API key needed)
 pytest -q
 ```
 
-The tests cover the statistics (real rules pass, coincidences and small-sample flukes fail, the Chernoff bound is a valid upper bound on exact binomial tails, recorded-unit detection), dirty-data robustness (1.2% broken rows per issue type), composite keys with duplicate tracing, skewed-but-valid allowed values, the SQL guard, constraint discovery (rediscovering basketball identities and finding nothing in independent random columns), primary- and foreign-key inference, full profile-level recall with zero false positives, full recall with the reference rules, the rule tester (rejecting unsafe SQL, rules missing the primary key, and over-strict rules), the agent tools (save, test, drop, no shadowing of heuristic rules, hidden tables blocked), the agent pipeline structure, and CSV loading.
+The tests cover the statistics (real rules pass, coincidences and small-sample flukes fail, the Chernoff bound is a valid upper bound on exact binomial tails, recorded-unit detection), dirty-data robustness (1.2% broken rows per issue type), composite keys with duplicate tracing, skewed-but-valid allowed values, the SQL guard, constraint discovery (rediscovering basketball identities and finding nothing in independent random columns), primary- and foreign-key inference, full profile-level recall with zero false positives, full recall with the reference rules, the rule tester (rejecting unsafe SQL, rules missing the primary key, and rules flagging significantly more than ε), the alpha-spending levels, the agent tools (save, test, drop, no shadowing of heuristic rules, hidden tables blocked), the agent pipeline structure, and CSV loading.
 
 ## Next steps
 

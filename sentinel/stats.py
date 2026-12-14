@@ -116,7 +116,16 @@ def p_above(rate: float, n: int, c: float) -> float:
     return math.exp(-n * kl_bernoulli(rate, c))
 
 
-def within_tolerance(rate: float, n: int) -> bool:
+def spending_alpha(i: int) -> float:
+    """Level for the i-th test when the number of tests isn't known in advance (an agent session).
+
+    alpha_i = 0.05 * 6 / (pi^2 * i^2). Since sum over i of 1/i^2 = pi^2 / 6, the levels add up to at
+    most 0.05 however many tests are run, so the union bound still caps the family-wise error at 5%.
+    """
+    return FAMILY_ALPHA * 6 / (math.pi ** 2 * max(i, 1) ** 2)
+
+
+def within_tolerance(rate: float, n: int, alpha: float | None = None) -> bool:
     """Is an observed exception rate consistent with at most epsilon?
 
     Every "almost all rows" check uses this instead of a hard cutoff. A rule is rejected only
@@ -124,7 +133,7 @@ def within_tolerance(rate: float, n: int) -> bool:
     2,850 (10.5%) passes as sampling noise around 10%, while 13% in the same table does not.
     """
     count_test("tol")
-    return rate <= ERROR_TOLERANCE or p_above(rate, n, ERROR_TOLERANCE) > TOL_ALPHA
+    return rate <= ERROR_TOLERANCE or p_above(rate, n, ERROR_TOLERANCE) > (TOL_ALPHA if alpha is None else alpha)
 
 
 def beats_chance(rate: float, n: int, c: float) -> bool:
