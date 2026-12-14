@@ -8,9 +8,11 @@ on clean data:
     order        a <= b      for related numeric columns (shared name stem or both money-like) and timestamps
     arithmetic   c = a + b   and   c = a * b   (checked fast in NumPy over sampled rows, then verified in SQL)
     distinct     a <> b      for two foreign keys into the same parent (e.g. buyer_id vs seller_id)
-  across a foreign key child.f -> parent.pk
+  across a foreign key child.f -> parent.pk (single-column or composite)
     temporal     child.t >= parent.t   (a child event can't precede its parent)
     equality     child.x = parent.x    (same-named attribute copied from the parent)
+    sum          SUM(child.y) = w * parent.y for a small integer w (team points = sum of player points;
+                 player plus-minus sums to 5x the team margin), allowing the rounding of the k summed values
 
 Every candidate is judged by one test, sentinel.stats.beats_chance: it may break on at most
 epsilon = 10% of rows, the share of rows that look random (d = r / c, with c the violation rate
@@ -268,4 +270,86 @@ def discover(con: duckdb.DuckDBPyConnection, profiles: dict[str, TableProfile],
                                   f"SELECT {sel_pk}c.{X}, p.{X} AS {parent}_{x} {join} WHERE c.{X} <> p.{X}",
                                   f"{child}.{x} equals {parent}.{x} (via {col})", "error", "discovered",
                                   f"matches in {1 - rate:.2%} of {n:,} joined rows"))
+
+    # ---- sums over a link: SUM(child.y) = w * parent.y ----
+    links = [(child, [col], parent, [ppk]) for child, col, parent, ppk in fks] + _composite_links(con, profiles)
+    for child, ccols, parent, pcols in links:
+        ctp, ptp = profiles[child], profiles[parent]
+        shared = [x for x in _numeric_cols(ptp) if x in set(_numeric_cols(ctp)) and x not in ccols + pcols]
+        if not shared:
+            continue
+        C, P = _q(child), _q(parent)
+        on = " AND ".join(f"c.{_q(a)} = p.{_q(b)}" for a, b in zip(ccols, pcols))
+        keys = ", ".join(f"p.{_q(k)}" for k in key_columns(ptp.primary_key)) or ", ".join(f"p.{_q(b)}" for b in pcols)
+        for y in shared:
+            stats.count_test("chance", 4)  # up to four forms are tried below: exact, <=, >=, rounded
+            Y = _q(y)
+            df = con.execute(f"SELECT p.{Y} AS x, sum(c.{Y}) AS s, count(c.{Y}) AS k FROM {P} p JOIN {C} c ON {on} "
+                             f"WHERE p.{Y} IS NOT NULL GROUP BY {keys}, p.{Y}").fetchnumpy()
+            x, sm, k = (np.asarray(df[v], dtype=float) for v in ("x", "s", "k"))
+            if len(x) == 0 or not (x != 0).any():
+                continue
+            w = float(np.round(np.median(sm[x != 0] / x[x != 0])))
+            if not 1 <= abs(w) <= 5:
+                continue  # small integer weights only, as for linear identities (e.g. plus-minus: 5 players on court)
+            n = len(x)
+            perm = np.random.default_rng(0).permutation(n)
+            resid = w * x - sm                       # parent side minus the children's sum
+            noise = 1e-9 * np.abs(sm)
+
+            def accept(bad: np.ndarray, bad_shuffled: np.ndarray) -> tuple[bool, float]:
+                r = float(np.mean(bad))
+                return (within_tolerance(r, n) and beats_chance(r, n, float(np.mean(bad_shuffled)))), r
+
+            # Try the strictest form first and keep the first that passes the same tests as every other pattern:
+            # 1. exact (points, steals, plus-minus)  2. one-sided, when the parent holds something the children
+            # don't (team turnovers no player is charged with)  3. equal within the rounding of the k summed
+            # values, each off by at most half its recorded unit (rounded player minutes)
+            form, (ok, r) = "exact", accept(np.abs(resid) > noise, np.abs(w * x[perm] - sm) > noise)
+            for sign, name in ((1, "le"), (-1, "ge")):
+                if not ok:
+                    form, (ok, r) = name, accept(sign * resid < -noise, sign * (w * x[perm] - sm) < -noise)
+            if not ok:
+                child_vals = con.execute(f"SELECT CAST({Y} AS DOUBLE) FROM {C} USING SAMPLE {SAMPLE_ROWS} ROWS").fetchnumpy()
+                unit = resolution(np.asarray(next(iter(child_vals.values())), dtype=float))
+                tol = k * unit / 2 + noise
+                form, (ok, r) = "rounded", accept(np.abs(resid) > tol, np.abs(w * x[perm] - sm) > tol)
+            if not ok:
+                continue
+            wtxt = "" if w == 1 else f"{w:g} * "
+            if form == "exact":
+                cond, rel = f"abs(sum(c.{Y}) - {w:g} * p.{Y}) > 1e-9 * abs(sum(c.{Y}))", "="
+            elif form == "le":
+                cond, rel = f"sum(c.{Y}) > {w:g} * p.{Y} + 1e-9 * abs(sum(c.{Y}))", "<="
+            elif form == "ge":
+                cond, rel = f"sum(c.{Y}) < {w:g} * p.{Y} - 1e-9 * abs(sum(c.{Y}))", ">="
+            else:
+                cond, rel = f"abs(sum(c.{Y}) - {w:g} * p.{Y}) > count(c.{Y}) * {unit / 2:.10g} + 1e-9 * abs(sum(c.{Y}))", "= (within rounding)"
+            rules.append(Rule(
+                f"{parent}_{y}_{'le' if form == 'le' else 'ge' if form == 'ge' else 'eq'}_sum_of_{child}", parent,
+                f"SELECT {keys}, p.{Y} AS {parent}_{y}, sum(c.{Y}) AS sum_{child}_{y} FROM {P} p JOIN {C} c ON {on} "
+                f"GROUP BY {keys}, p.{Y} HAVING {cond}",
+                f"sum of {child}.{y} {rel} {wtxt}{parent}.{y} (via {' + '.join(ccols)})", "error", "discovered",
+                f"{form} sum; holds for {1 - r:.2%} of {n:,} {parent} rows"))
     return rules
+
+
+def _composite_links(con: duckdb.DuckDBPyConnection, profiles: dict[str, TableProfile]) -> list[tuple]:
+    """(child, cols, parent, cols) where the child holds all columns of a parent's composite key,
+    and (nearly) every child key combination exists in the parent (same epsilon test as foreign keys)."""
+    out = []
+    for parent, ptp in profiles.items():
+        pk = key_columns(ptp.primary_key)
+        if len(pk) < 2:
+            continue
+        for child, ctp in profiles.items():
+            names = {c.name for c in ctp.columns}
+            if child == parent or not set(pk) <= names:
+                continue
+            on = " AND ".join(f"c.{_q(k)} = p.{_q(k)}" for k in pk)
+            n, found = con.execute(
+                f"SELECT count(*), count(*) FILTER (WHERE EXISTS (SELECT 1 FROM {_q(parent)} p WHERE {on})) "
+                f"FROM {_q(child)} c WHERE " + " AND ".join(f"c.{_q(k)} IS NOT NULL" for k in pk)).fetchone()
+            if n and within_tolerance(1 - found / n, n):
+                out.append((child, pk, parent, pk))
+    return out

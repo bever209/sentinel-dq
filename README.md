@@ -11,7 +11,7 @@
 Most data-quality tools need someone to hand-write every check. Sentinel uses three layers, each catching what the one before can't:
 
 1. **Profiler + heuristics (deterministic):** column statistics produce rules for nulls, unique keys, non-negative values, formats, allowed values, foreign keys, future dates and extreme outliers.
-2. **Constraint discovery (deterministic):** searches the data for invariants that span columns and tables: `a ≤ b` orderings, arithmetic identities (`total = quantity × unit_price`, and integer-weighted linear formulas found by least squares), child events that can't precede their parent, attributes copied from a parent row, and two foreign keys that must differ.
+2. **Constraint discovery (deterministic):** searches the data for invariants that span columns and tables, including sums of child rows (team totals = sum of player stats): `a ≤ b` orderings, arithmetic identities (`total = quantity × unit_price`, and integer-weighted linear formulas found by least squares), child events that can't precede their parent, attributes copied from a parent row, and two foreign keys that must differ.
 3. **Rule-author agent (Gemini via Google ADK):** explores the tables and writes the rules that depend on what values *mean*, such as what each order status implies about shipping and refunds. It tests every rule against the data before saving it.
 4. **Rule-reviewer agent:** re-reads the saved rules and drops any that are redundant or likely to flag legitimate rows.
 5. **Runner + report:** runs everything, scores each table, and writes a Markdown report. Gemini can add an executive summary.
@@ -60,7 +60,7 @@ Every threshold comes from two numbers, defined once in [`sentinel/stats.py`](se
   - **Significance:** under "no rule", violations are Binomial(n, c), and the p-value (Chernoff bound) must be at most the run's α. For a pattern that random pairs break 20% of the time, 0 violations in 20 rows proves nothing (chance gives that 1% of the time), while 0 in 40 does (0.01%).
   - **Checked against data:** across 11 generated datasets, real rules had `d` = 0.00–0.50 at 1.2% errors. The one coincidental pattern under the ε cap (`refund ≤ unit_price`, true only for single-item orders) had `d` = 0.63–0.96, so 1/2 rejects it with margin.
 - **Formulas allow exactly the rounding error the data can have:** half the unit the column is recorded in (±0.005 for cents, ±0.5 for integers), detected from the values.
-- **Category typos** must be at least 4× rarer than the rarest real value *and* that gap must be statistically real: if the two counts came from equally common values, the smaller would follow Binomial(m + t, ½). So 232 vs 6 counts as a gap, but 20 vs 5 doesn't.
+- **Category typos** must be at least 4× rarer than the rarest real value *and* that gap must be statistically real: if the two counts came from equally common values, the smaller would follow Binomial(m + t, ½). So 232 vs 6 counts as a gap, but 20 vs 5 doesn't. A rare value that keeps the format of the common ones (a new season `2026-27` among `2021-22`…`2025-26`) is not a typo.
 - **Outliers** (warnings) use a robust z-score on a log scale (median and MAD), with the cutoff set so that n clean values would raise at most 0.05 false warnings in expectation: z = Φ⁻¹(1 − 0.05 / n).
 
 What is still a judgment call, not derived or calibrated: the 4× effect size for typos and the name hints (`plus_minus` is signed, `price` and `total` are money).
@@ -86,6 +86,27 @@ Run on 104,640 real NBA player box scores and 4,920 games (exported from [Courts
 - proposed 45 heuristic rules, correctly skipping the non-negative rule for `plus_minus`, a signed stat;
 - **rediscovered basketball's scoring rules from the data alone:** `pts = 2*fgm + fg3m + ftm`, `reb = oreb + dreb`, `fgm ≤ fga`, `fg3m ≤ fg3a`, `ftm ≤ fta`, `fg3m ≤ fgm`. These are the same checks hand-written in Courtside's StatGuard;
 - raised **0 false positives** across 109,560 rows, in about 4 seconds.
+
+### Real *dirty* data: raw NBA tables, scored against Courtside's StatGuard
+
+The clean export above has no errors left to find, so Sentinel was also run on Courtside's **raw** tables (137,557 player rows and 12,862 team rows, before any validation), with no setup, and its output compared with what StatGuard's hand-written rules found.
+
+| Real issue (found by StatGuard) | First version of Sentinel | Now |
+| --- | --- | --- |
+| Denver's 2026-11-14 game logged at 168 team minutes | missed | **caught**: player minutes sum to 242 (`sum of player_box.min = team_games.min` within rounding) |
+| 31 games where player plus-minus doesn't sum to 5 × team margin | missed | **caught, all 31**, plus 16 smaller mismatches StatGuard's ±5 allowance lets through (`sum of player_box.plus_minus = 5 * team_games.plus_minus`, exact) |
+| Team turnovers no player is charged with | — | **learned the right rule**: `sum of player_box.tov <= team_games.tov` (0 violations), the same rule StatGuard uses |
+| Player minutes vs team minutes (StatGuard: 6 games at ±3) | missed | 1 game (Denver); the other 5 are within the rounding of 10+ rounded minutes |
+| 11 neutral-site games (both teams listed as away) | missed | missed (needs comparing two rows of the same game) |
+| 2 players with more minutes than the game length | missed | missed (a per-row comparison against the team row) |
+| **False alarms** | **6,828 rows**: the in-progress 2026-27 season called a typo | **0** |
+
+What changed:
+- **Sum checks across a link** (`discovery.py`): `SUM(child.y) = w × parent.y` for a small integer w, over single-column or composite foreign keys (`player_box (game_id, team_id) → team_games`). The strictest form that passes the usual tests wins: exact, then one-sided (`≤`/`≥`, when the parent holds something the children don't), then equal within the rounding of the k summed values (k × half the recorded unit).
+- **Format-aware typo detection:** a rare value is a typo only if it breaks the format; when every common value is a code with one format containing digits (seasons, years), a rare value in that same format is a new value.
+- **Tried and removed:** low-side outlier warnings. On real data the low tail of small counts isn't log-normal, and they raised 4,598 false warnings (players with 1–2 minutes).
+
+Demo, stress-test and clean-NBA results are unchanged by these additions.
 
 ## Quick start
 
@@ -156,7 +177,7 @@ sentinel/
   cli.py         `sentinel` command
 agents/sentinel_agent/   `adk web` entry point
 examples/                hand-written reference business rules
-tests/                   35 tests (no network or API key needed)
+tests/                   37 tests (no network or API key needed)
 ```
 
 ## Testing

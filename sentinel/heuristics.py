@@ -47,11 +47,21 @@ def _accepted_values(counts: list[tuple]) -> list:
         m, t = counts[cut - 1][1], counts[cut][1]
         if ratios[cut - 1] >= ACCEPTED_GAP and within_tolerance(tail / total, total) \
                 and p_below(t / (m + t), m + t, 0.5) <= stats.ALPHA:
-            keep = keep[:cut]
+            # A typo breaks the format; a new valid value keeps it. If every common value is a code with
+            # one exact format that contains digits (seasons like 2024-25, years, versions), a rare value
+            # in that same format is a new value (the in-progress season), not a typo.
+            shapes = {_shape(v) for v in keep[:cut]}
+            fmt = next(iter(shapes)) if len(shapes) == 1 else None
+            keep = keep[:cut] + [v for v in keep[cut:] if fmt and "9" in fmt and _shape(v) == fmt]
     norm = {}
     for v in keep:  # keep the most frequent spelling of each case-folded value
         norm.setdefault(str(v).strip().lower(), v)
     return list(norm.values())
+
+
+def _shape(v) -> str:
+    """The format of a value: digits -> 9, lower-case letters -> a, upper-case -> A ('2024-25' -> '9999-99')."""
+    return re.sub(r"[a-z]", "a", re.sub(r"[A-Z]", "A", re.sub(r"[0-9]", "9", str(v))))
 
 
 def _family(dtype: str) -> str:
@@ -93,6 +103,8 @@ def propose(con: duckdb.DuckDBPyConnection, profiles: dict[str, TableProfile],
             # outliers on a log scale with a robust (median / MAD) spread: the cutoff z is set so that
             # n clean values would raise at most 0.05 false warnings in expectation (z = Phi^-1(1 - 0.05/n))
             if c.is_numeric and c.log_mad and c.positive and c.name not in key_columns(pk) and not c.name.endswith("_id"):
+                # upper tail only: on real data (NBA minutes, steals) the low tail of counts near zero is far from
+                # log-normal, and a low-side test raised thousands of false warnings (players with 1-2 minutes)
                 z = outlier_z(c.positive)
                 cut = math.exp(c.log_median + z * MAD_TO_SIGMA * c.log_mad)
                 rules.append(Rule(f"{t}_{c.name}_extreme", t, f"SELECT {_select(pk, c.name)} FROM {T} WHERE {C} > {cut:.6g}",

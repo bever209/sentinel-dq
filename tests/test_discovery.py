@@ -90,3 +90,41 @@ def test_family_wise_levels_follow_the_run_and_are_restored(con, profiles):
     seen = {}
     stats.run_with_family_control(lambda: seen.setdefault(len(seen), (stats.ALPHA, stats.TOL_ALPHA)))
     assert seen[1][0] == stats.FAMILY_ALPHA / 1 and seen[1][1] == stats.FAMILY_ALPHA / 1  # no tests counted -> m = 1
+
+
+def test_sum_over_a_composite_link_exact_one_sided_and_rounded():
+    import duckdb
+    import numpy as np
+    from sentinel import discovery, heuristics, pipeline, profile
+    rng = np.random.default_rng(1)
+    con = duckdb.connect(":memory:")
+    teams, players = [], []
+    for g in range(1, 301):
+        for t in (1, 2):
+            pts = rng.integers(0, 30, 10)
+            tov = rng.integers(0, 4, 10)
+            sec = rng.integers(60, 2400, 10)                      # true seconds; minutes are rounded
+            team_tov = int(tov.sum()) + int(rng.integers(0, 3))   # team turnovers no player is charged with
+            teams.append((g, t, int(pts.sum()), team_tov, round(sec.sum() / 60)))
+            players += [(g, t, i, int(pts[i]), int(tov[i]), round(sec[i] / 60)) for i in range(10)]
+    teams[0] = (1, 1, teams[0][2] + 7, teams[0][3], teams[0][4])        # one bad team total
+    con.execute("CREATE TABLE team_games (game_id INT, team_id INT, pts INT, tov INT, min DOUBLE)")
+    con.executemany("INSERT INTO team_games VALUES (?, ?, ?, ?, ?)", teams)
+    con.execute("CREATE TABLE player_box (game_id INT, team_id INT, player_id INT, pts INT, tov INT, min DOUBLE)")
+    con.executemany("INSERT INTO player_box VALUES (?, ?, ?, ?, ?, ?)", players)
+    profs = profile.profile_all(con)
+    _, found, _ = pipeline.find_rules(con, profs)
+    desc = {r.description for r in found}
+    assert "sum of player_box.pts = team_games.pts (via game_id + team_id)" in desc
+    assert "sum of player_box.tov <= team_games.tov (via game_id + team_id)" in desc
+    assert "sum of player_box.min = (within rounding) team_games.min (via game_id + team_id)" in desc
+    pts_rule = next(r for r in found if r.name == "team_games_pts_eq_sum_of_player_box")
+    assert con.execute(pts_rule.sql).df()[["game_id", "team_id"]].values.tolist() == [[1, 1]]
+
+
+def test_a_new_value_in_the_same_format_is_not_a_typo():
+    from sentinel.heuristics import _accepted_values
+    seasons = [("2021-22", 1230), ("2022-23", 1230), ("2023-24", 1230), ("2024-25", 1230), ("2026-27", 60)]
+    assert "2026-27" in _accepted_values(seasons)                    # the in-progress season is valid
+    statuses = [("completed", 1800), ("shipped", 600), ("pending", 300), ("cancelled", 232), ("done", 6)]
+    assert "done" not in _accepted_values(statuses)                  # a word typo is still caught
