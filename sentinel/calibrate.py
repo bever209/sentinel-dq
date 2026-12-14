@@ -8,8 +8,9 @@ chosen by validation, like a regularization constant:
      per issue type), plus the default demo, which has a legitimately optional column.
   2. For each candidate epsilon, run heuristics + constraint discovery and score recall and
      false-positive rows against the planted ground truth.
-  3. Choose the SMALLEST epsilon that reaches the best recall with zero false positives:
-     the most conservative value that loses nothing.
+  3. Find, by bisection, the feasible band [low, high): every epsilon in it gives the best recall with
+     zero false positives. Choose its maximum-margin point, the geometric mean sqrt(low * high),
+     which is equally far (in ratio terms) from dropping a real rule and from inventing one.
 
 Run with `sentinel calibrate`; it prints the table and the choice and changes no files.
 """
@@ -32,34 +33,84 @@ DATASETS = {
 }
 
 
-def sweep(seeds=(1, 2), grid=GRID, now_sql: str = "TIMESTAMP '2026-05-01'") -> pd.DataFrame:
+def _score(cons, eps: float, now_sql: str) -> tuple[float, int]:
+    """(mean single+cross recall, total false-positive rows) over the validation datasets at one epsilon."""
     saved = stats.ERROR_TOLERANCE, discovery.EPS
-    rows = []
     try:
-        with tempfile.TemporaryDirectory() as tmp:
-            for name, kw in DATASETS.items():
-                for seed in seeds:
-                    path = str(Path(tmp) / f"{name.replace(' ', '_').replace('%', '')}_{seed}.duckdb")
-                    demo_data.write(path, seed=seed, **kw)
-                    con = source.open_source(path)
-                    profs = profile.profile_all(con)
-                    for eps in grid:
-                        stats.ERROR_TOLERANCE = discovery.EPS = eps
-                        h, d, _ = pipeline.find_rules(con, profs, now_sql=now_sql)
-                        s = evaluate.score(con, h + d, profs)
-                        rows.append({"dataset": name, "seed": seed, "epsilon": eps,
-                                     "recall": s["recall_profile"] * 84 / 168 + s["recall_business"] * 84 / 168,
-                                     "false_positive_rows": s["false_positive_rows"]})
-                    con.close()
+        stats.ERROR_TOLERANCE = discovery.EPS = eps
+        rec, fp = [], 0
+        for con, profs in cons:
+            h, d, _ = pipeline.find_rules(con, profs, now_sql=now_sql)
+            s = evaluate.score(con, h + d, profs)
+            rec.append((s["recall_profile"] + s["recall_business"]) / 2)
+            fp += s["false_positive_rows"]
+        return sum(rec) / len(rec), fp
     finally:
         stats.ERROR_TOLERANCE, discovery.EPS = saved
+
+
+def _datasets(tmp: str, seeds):
+    out = []
+    for name, kw in DATASETS.items():
+        for seed in seeds:
+            path = str(Path(tmp) / f"{name.replace(' ', '_').replace('%', '')}_{seed}.duckdb")
+            demo_data.write(path, seed=seed, **kw)
+            con = source.open_source(path)
+            out.append((con, profile.profile_all(con)))
+    return out
+
+
+def sweep(seeds=(1, 2), grid=GRID, now_sql: str = "TIMESTAMP '2026-05-01'") -> pd.DataFrame:
+    rows = []
+    with tempfile.TemporaryDirectory() as tmp:
+        cons = _datasets(tmp, seeds)
+        for eps in grid:
+            rec, fp = _score(cons, eps, now_sql)
+            rows.append({"epsilon": eps, "recall": rec, "false_positive_rows": fp})
+        for con, _ in cons:
+            con.close()
     return pd.DataFrame(rows)
 
 
+def band(seeds=(1, 2), now_sql: str = "TIMESTAMP '2026-05-01'", tol: float = 0.001) -> tuple[float, float, float]:
+    """Exact feasible interval [low, high) and the best recall, by bisection.
+
+    low  = smallest epsilon that reaches the best recall with zero false positives
+    high = smallest epsilon at which a false positive appears
+    Every epsilon in [low, high) makes the same, fully correct decisions on the validation data; outside
+    it, a real rule is dropped (below low) or an optional column is called required (at or above high).
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        cons = _datasets(tmp, seeds)
+        best = max(_score(cons, e, now_sql)[0] for e in (0.10, 0.15))
+
+        def good(e):
+            r, fp = _score(cons, e, now_sql)
+            return r >= best - 1e-12 and fp == 0
+
+        lo, hi = 0.001, 0.10          # good(0.10) holds; find where it starts
+        while hi - lo > tol:
+            mid = (lo + hi) / 2
+            lo, hi = (lo, mid) if good(mid) else (mid, hi)
+        low = hi
+        lo, hi = 0.10, 0.30           # no false positives at 0.10; find where they start
+        while hi - lo > tol:
+            mid = (lo + hi) / 2
+            lo, hi = (mid, hi) if _score(cons, mid, now_sql)[1] == 0 else (lo, mid)
+        high = hi
+        for con, _ in cons:
+            con.close()
+    return low, high, best
+
+
+def max_margin(low: float, high: float) -> float:
+    """The point of [low, high) farthest from both edges in ratio terms: low * k = x = high / k."""
+    return (low * high) ** 0.5
+
+
 def choose(df: pd.DataFrame) -> tuple[float, pd.DataFrame]:
-    """Smallest epsilon with zero false positives everywhere and the best mean recall."""
-    tab = (df.groupby("epsilon").agg(recall=("recall", "mean"), false_positive_rows=("false_positive_rows", "sum"))
-             .reset_index())
+    """Smallest grid epsilon with zero false positives everywhere and the best mean recall."""
+    tab = df.groupby("epsilon").agg(recall=("recall", "mean"), false_positive_rows=("false_positive_rows", "sum")).reset_index()
     safe = tab[tab["false_positive_rows"] == 0]
     best = safe["recall"].max()
     return float(safe.loc[safe["recall"] >= best - 1e-12, "epsilon"].min()), tab

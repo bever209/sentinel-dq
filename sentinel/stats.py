@@ -2,7 +2,7 @@
 
 Two numbers set every threshold in Sentinel:
 
-  ERROR_TOLERANCE (epsilon = 10%) the largest share of rows a rule may flag and still be
+  ERROR_TOLERANCE (epsilon = 12.9%) the largest share of rows a rule may flag and still be
                                   called a rule. The same epsilon is used for not-null,
                                   non-negative, email format, foreign keys, the typo tail of
                                   allowed values, and discovered patterns.
@@ -12,15 +12,20 @@ Two numbers set every threshold in Sentinel:
 
 Why epsilon is calibrated rather than derived. From one column's counts alone, "a required
 field with 11% bad rows" and "an optional field that is empty 11% of the time" produce exactly
-the same data, so no test on that column can tell them apart (the two are not identifiable).
-Epsilon is therefore a prior on how dirty data gets, and it is set the way a regularization
-constant is: by validation (`sentinel calibrate`). On generated datasets with known errors
-(0.5% to 2.5% broken rows per issue type), recall rises with epsilon up to 10% and false
-positives stay at zero up to 15%; at 20% an optional column (shipped_at, about 21% empty)
-starts being called required. The rule: take the SMALLEST epsilon that reaches the best
-validation recall with zero false positives, i.e. the most conservative value that loses
-nothing (the same idea as the one-standard-error rule). Held-out seeds and real NBA box
-scores (0 false positives from 5% to 15%) confirm the choice.
+the same data, so no function of that column can tell them apart (the two are not identifiable).
+Epsilon is therefore a prior on how dirty data gets, and it is set by validation
+(`sentinel calibrate`) on generated datasets with known errors (0.5% to 2.5% broken rows per issue
+type, plus a demo with a legitimately optional column):
+
+  1. Feasible band, computed exactly by bisection: every epsilon in [8.9%, 18.7%) makes the same,
+     fully correct decisions (best recall, zero false positives). Below 8.9% a real rule is dropped
+     (the dirtiest users table has 11% malformed emails); from 18.7% an optional column (shipped_at,
+     about 21% empty) is called required. Held-out seeds give the same band ([8.9%, 18.4%)).
+  2. Choice inside the band, with no free constant: the maximum-margin point, equally far from both
+     failure edges in ratio terms, i.e. the geometric mean sqrt(8.9% x 18.7%) = 12.9%. It survives
+     data 1.45x dirtier than validation before dropping a real rule, and optional columns 1.45x
+     cleaner before inventing one.
+  3. Real NBA box scores: 0 false positives anywhere from 5% to 15%.
 
 Contamination model. A pattern is judged against chance: c is how often it breaks when one
 side is randomly re-paired (shuffled). If a share pi of rows follow the pattern and the rest
@@ -42,7 +47,7 @@ from statistics import NormalDist
 
 import numpy as np
 
-ERROR_TOLERANCE = 0.10   # calibrated: see the module docstring and sentinel.calibrate
+ERROR_TOLERANCE = 0.129  # calibrated: max-margin point of the feasible band, see above and sentinel.calibrate
 
 # Significance levels (family-wise error control). Two kinds of mistake, two families of tests:
 #   ALPHA      "is this pattern better than chance?" A false pass INVENTS a rule. Bonferroni over the
@@ -129,8 +134,8 @@ def within_tolerance(rate: float, n: int, alpha: float | None = None) -> bool:
     """Is an observed exception rate consistent with at most epsilon?
 
     Every "almost all rows" check uses this instead of a hard cutoff. A rule is rejected only
-    when its exception rate is significantly above epsilon (p <= TOL_ALPHA), so 300 bad values in
-    2,850 (10.5%) passes as sampling noise around 10%, while 13% in the same table does not.
+    when its exception rate is significantly above epsilon (p <= TOL_ALPHA), so 380 bad values in
+    2,850 (13.3%) passes as sampling noise around 12.9%, while 16% in the same table does not.
     """
     count_test("tol")
     return rate <= ERROR_TOLERANCE or p_above(rate, n, ERROR_TOLERANCE) > (TOL_ALPHA if alpha is None else alpha)

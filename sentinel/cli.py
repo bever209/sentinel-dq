@@ -107,12 +107,15 @@ def calibrate(seeds: int = typer.Option(2, help="Generated datasets per dirt lev
     """Choose the error tolerance (epsilon) by validation on generated data (prints only)."""
     from sentinel import calibrate as cal, stats
 
+    s = tuple(range(1, seeds + 1))
     with console.status("Sweeping epsilon over generated datasets..."):
-        df = cal.sweep(seeds=tuple(range(1, seeds + 1)))
-    eps, tab = cal.choose(df)
-    _table(tab, "Mean single- and cross-column recall, total false-positive rows")
-    console.print(f"Chosen epsilon (smallest with best recall and zero false positives): [bold]{eps:.0%}[/bold] "
-                  f"(currently set: {stats.ERROR_TOLERANCE:.0%})")
+        df = cal.sweep(seeds=s)
+    _table(df, "Mean single- and cross-column recall, total false-positive rows")
+    with console.status("Finding the exact feasible band by bisection..."):
+        low, high, best = cal.band(seeds=s)
+    console.print(f"Feasible band (best recall {best:.1%}, zero false positives): [{low:.1%}, {high:.1%})")
+    console.print(f"Max-margin choice sqrt(low x high) = [bold]{cal.max_margin(low, high):.1%}[/bold], "
+                  f"{cal.max_margin(low, high) / low:.2f}x from each edge (currently set: {stats.ERROR_TOLERANCE:.1%})")
 
 
 @app.command()

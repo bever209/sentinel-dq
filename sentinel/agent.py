@@ -9,7 +9,7 @@
 The agents only touch the data through the tools below: read-only SQL (sqlglot
 guard), a rule tester, and a rule store. A rule is only saved if it parses, runs,
 returns the primary key, and flags no more rows than any other rule may: not significantly more
-than epsilon (10%, calibrated). Each test in a session gets level sentinel.stats.spending_alpha(i),
+than epsilon (12.9%, calibrated). Each test in a session gets level sentinel.stats.spending_alpha(i),
 so the whole session's family-wise error stays at or below 5% however many rules are tried.
 """
 
