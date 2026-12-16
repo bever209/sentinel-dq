@@ -37,6 +37,7 @@ from __future__ import annotations
 import itertools
 import os
 import re
+from dataclasses import dataclass, field
 
 import duckdb
 import numpy as np
@@ -392,8 +393,7 @@ def _conditional_rules(con: duckdb.DuckDBPyConnection, t: str, tp: TableProfile)
                     if bad_v and _depends(con, T, f"{S} = {lit}", f"NOT coalesce({P}, FALSE)", others):
                         continue
                     out.append(Rule(
-                        f"{t}_{s_col.name}_{re.sub(r'[^a-z0-9]+', '_', str(v).lower())}_implies_{y.name}_"
-                        f"{label.replace(' ', '_').replace('>', 'pos').replace('<', 'neg').replace('=', 'zero')}", t,
+                        conditional_name(t, s_col.name, v, y.name, label), t,
                         f"SELECT {sel_pk}, {S}, {Y} FROM {T} WHERE {S} = {lit} AND NOT coalesce({P}, FALSE)",
                         f"when {s_col.name} = {v}, {y.name} {label}", "error", "discovered",
                         f"holds for {1 - r:.2%} of {n_v:,} rows with {s_col.name} = {v}, vs {1 - c:.2%} elsewhere"))
@@ -424,3 +424,99 @@ def _depends(con: duckdb.DuckDBPyConnection, T: str, where: str, bad: str, cats:
             if pv * m <= stats.TOL_ALPHA:
                 return True
     return False
+
+
+# ---------------------------------------------------------------------------
+# Conditional rules proposed from outside the search (the Gemini rule author)
+# ---------------------------------------------------------------------------
+# A conditional rule names its parts (condition column, value, target column, property), so the code
+# knows what the chance baseline is: how often the property fails on rows with a DIFFERENT value of
+# the condition column. That lets an agent's rule face exactly the tests a discovered rule faces,
+# instead of only the error tolerance that is all free-form SQL allows.
+
+CONDITIONAL_PROPS = {"is null": "{Y} IS NULL", "is not null": "{Y} IS NOT NULL",
+                     "= 0": "{Y} = 0", "> 0": "{Y} > 0", "< 0": "{Y} < 0"}
+NUMERIC_PROPS = {"= 0", "> 0", "< 0"}
+
+
+def conditional_name(t: str, s: str, v, y: str, label: str) -> str:
+    """The rule name discovery gives "when s = v, y label", so an agent can't save a duplicate under another name."""
+    return (f"{t}_{s}_{re.sub(r'[^a-z0-9]+', '_', str(v).lower())}_implies_{y}_"
+            f"{label.replace(' ', '_').replace('>', 'pos').replace('<', 'neg').replace('=', 'zero')}")
+
+
+@dataclass
+class ConditionalTest:
+    ok: bool
+    reason: str = ""
+    rule: Rule | None = None
+    rate: float = 0.0          # r: share of rows with s = v that break the property
+    chance_rate: float = 0.0   # c: share of the other rows that break it
+    rows: int = 0              # rows with s = v
+    violations: int = 0
+    sample: list = field(default_factory=list)
+
+
+def judge_conditional(con: duckdb.DuckDBPyConnection, tp: TableProfile, s: str, value, y: str, prop: str,
+                      alpha: float | None = None, source: str = "agent") -> ConditionalTest:
+    """Hold "when s = value, y prop" to the full discovery standard.
+
+    Passes only if (1) the rows with s = value break it within epsilon, (2) it is specific to that value
+    (d = r / c <= 1/2, with c the break rate on the other rows), (3) a Chernoff bound puts the chance of
+    so few breaks, if the property were no more likely here than elsewhere, at or below `alpha`, and
+    (4) the breaking rows are scattered rather than following another categorical column.
+    `alpha` is the caller's per-test level (an agent session passes sentinel.stats.spending_alpha(i)).
+    """
+    t, pk = tp.name, key_columns(tp.primary_key)
+    cols = {c.name: c for c in tp.columns}
+    for col in (s, y):
+        if col not in cols:
+            return ConditionalTest(False, f"{t} has no column {col}")
+    if s == y or s in pk or y in pk:
+        return ConditionalTest(False, "the condition and target must be two different non-key columns")
+    if prop not in CONDITIONAL_PROPS:
+        return ConditionalTest(False, f"property must be one of: {', '.join(CONDITIONAL_PROPS)}")
+    if prop in NUMERIC_PROPS and not cols[y].is_numeric:
+        return ConditionalTest(False, f"'{prop}' needs a numeric target column; {y} is {cols[y].dtype}")
+    T, S, Y = _q(t), _q(s), _q(y)
+    P = CONDITIONAL_PROPS[prop].format(Y=Y)
+    cond = f"CAST({S} AS VARCHAR) = '{str(value).replace(chr(39), chr(39) * 2)}'"
+    bad = f"NOT coalesce({P}, FALSE)"
+    n_v, bad_v, n_all, bad_all = con.execute(
+        f"SELECT count(*) FILTER (WHERE {cond}), count(*) FILTER (WHERE {cond} AND {bad}), "
+        f"count(*) FILTER (WHERE {S} IS NOT NULL), count(*) FILTER (WHERE {S} IS NOT NULL AND {bad}) FROM {T}").fetchone()
+    n_rest, bad_rest = n_all - n_v, bad_all - bad_v
+    if not n_v:
+        return ConditionalTest(False, f"no rows have {s} = {value}")
+    if not n_rest:
+        return ConditionalTest(False, f"every row has {s} = {value}, so the rule is not conditional")
+    r, c = bad_v / n_v, bad_rest / n_rest
+    out = ConditionalTest(False, "", None, r, c, n_v, bad_v)
+    if not within_tolerance(r, n_v, alpha):
+        out.reason = (f"{r:.1%} of rows with {s} = {value} break it, significantly more than the "
+                      f"{EPS:.0%} a rule may flag; too strict or wrong")
+    elif c == 0:
+        out.reason = (f"{y} {prop} holds on every other row too, so it is not specific to {s} = {value}; "
+                      "a table-wide rule covers it")
+    elif r / c > stats.MAX_RANDOM_SHARE:
+        out.reason = (f"breaks on {r:.1%} of rows with {s} = {value} vs {c:.1%} of other rows (d = {r / c:.2f} > 1/2): "
+                      "not much better than chance, likely a coincidence")
+    elif stats.p_below(r, n_v, c) > (stats.ALPHA if alpha is None else alpha):
+        out.reason = (f"not enough evidence: with only {n_v} rows, {bad_v} breaks could happen by chance "
+                      f"(Chernoff bound {stats.p_below(r, n_v, c):.2g})")
+    elif bad_v and _depends(con, T, cond, bad, [g.name for g in tp.columns if g.name not in pk and g.name != s
+                                                and 1 < g.distinct <= 20 and g.null_rate == 0
+                                                and (g.is_text or g.dtype.upper().startswith("BOOL"))]):
+        out.reason = ("the rows breaking it cluster in one category of another column, so they likely follow a "
+                      "legitimate reason rather than being errors")
+    else:
+        sel = ", ".join(dict.fromkeys([*(_q(k) for k in pk), S, Y]))
+        out.ok = True
+        out.rule = Rule(conditional_name(t, s, value, y, prop), t,
+                        f"SELECT {sel} FROM {T} WHERE {cond} AND {bad}",
+                        f"when {s} = {value}, {y} {prop}", "error", source,
+                        f"holds for {1 - r:.2%} of {n_v:,} rows with {s} = {value}, vs {1 - c:.2%} elsewhere")
+    if bad_v:
+        sel = ", ".join(dict.fromkeys([*(_q(k) for k in pk), S, Y]))
+        out.sample = con.execute(f"SELECT {sel} FROM {T} WHERE {cond} AND {bad} LIMIT 5").df().astype(str).to_dict("records")
+    return out

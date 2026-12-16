@@ -7,10 +7,21 @@
                         too strict, or likely to flag legitimate rows
 
 The agents only touch the data through the tools below: read-only SQL (sqlglot
-guard), a rule tester, and a rule store. A rule is only saved if it parses, runs,
-returns the primary key, and flags no more rows than any other rule may: not significantly more
-than epsilon (10%, a validated baseline). Each test in a session gets level sentinel.stats.spending_alpha(i),
-so the whole session's family-wise error stays at or below 5% however many rules are tried.
+guard), rule testers, and a rule store. Two ways to save a rule:
+
+  save_conditional_rule  "when S = v, Y is null / not null / = 0 / > 0 / < 0". The parts are named, so
+                         the code knows the chance baseline (the break rate on rows with other values of S)
+                         and runs the same tests as discovery (sentinel.discovery.judge_conditional):
+                         within epsilon, d <= 1/2, Chernoff-significant, breaking rows scattered.
+                         Saved as an error.
+  save_rule              free-form SQL. It must parse, run, return the primary key and flag no more rows
+                         than epsilon (10%) allows. If its filter tests ONE column (sentinel.guard.
+                         single_filter_column), that is the same standard as a heuristic, so it is saved as
+                         an error. If it links several columns (or uses joins or subqueries), the code can't
+                         tell what to shuffle for a chance test, so it is saved as an UNVERIFIED WARNING.
+
+Each test in a session gets level sentinel.stats.spending_alpha(i), so the whole session's
+family-wise error stays at or below 5% however many rules are tried.
 """
 
 from __future__ import annotations
@@ -22,7 +33,7 @@ from dataclasses import asdict
 import duckdb
 from google.adk.agents import Agent, SequentialAgent
 
-from sentinel import config, guard, stats
+from sentinel import config, discovery, guard, stats
 from sentinel.profile import TableProfile
 from sentinel.rules import Rule, test_rule
 from sentinel.source import user_tables
@@ -121,29 +132,99 @@ def check_rule(table: str, sql: str) -> dict:
     return asdict(ws.test(Rule("candidate", table, sql), pk))
 
 
-def save_rule(name: str, table: str, sql: str, description: str, rationale: str, severity: str = "error") -> dict:
-    """Save a rule after it passes check_rule. Saving re-tests it; failing rules are rejected.
+def _judge(table: str, condition_column: str, condition_value: str, target_column: str, property: str):
+    """One conditional-rule test at the session's next alpha-spending level."""
+    ws = _ws()
+    if table not in ws.profiles:
+        return discovery.ConditionalTest(False, f"unknown table {table}")
+    ws.n_tests += 1
+    return discovery.judge_conditional(ws.con, ws.profiles[table], condition_column, condition_value,
+                                       target_column, property, alpha=stats.spending_alpha(ws.n_tests))
+
+
+def check_conditional_rule(table: str, condition_column: str, condition_value: str,
+                           target_column: str, property: str) -> dict:
+    """Test a conditional rule "when condition_column = condition_value, target_column property" without saving it.
+
+    Held to the same tests as rules Sentinel discovers itself: few breaking rows, specific to this value
+    (breaks much less than on rows with other values), statistically significant, and breaking rows
+    scattered rather than following another column.
 
     Args:
-        name: snake_case name, e.g. orders_total_matches_quantity_times_price.
+        table: The table, e.g. 'orders'.
+        condition_column: The column in the condition, e.g. 'status'.
+        condition_value: Its value, e.g. 'cancelled'.
+        target_column: The column the rule constrains, e.g. 'shipped_at'.
+        property: One of 'is null', 'is not null', '= 0', '> 0', '< 0'.
+
+    Returns:
+        ok, reason if it failed, rate (break rate for this value), chance_rate (break rate on other rows),
+        violations, and sample breaking rows.
+    """
+    t = _judge(table, condition_column, condition_value, target_column, property)
+    return {"ok": t.ok, "reason": t.reason, "rate": round(t.rate, 4), "chance_rate": round(t.chance_rate, 4),
+            "rows_with_value": t.rows, "violations": t.violations, "sample": t.sample}
+
+
+def save_conditional_rule(table: str, condition_column: str, condition_value: str,
+                          target_column: str, property: str, rationale: str) -> dict:
+    """Save a conditional rule as an error-severity rule. Saving re-tests it with the full tests.
+
+    Prefer this over save_rule whenever a rule has the form "when column = value, other column is
+    null / not null / = 0 / > 0 / < 0".
+
+    Args:
+        table: The table, e.g. 'orders'.
+        condition_column: The column in the condition, e.g. 'status'.
+        condition_value: Its value, e.g. 'cancelled'.
+        target_column: The column the rule constrains, e.g. 'shipped_at'.
+        property: One of 'is null', 'is not null', '= 0', '> 0', '< 0'.
+        rationale: Why this should hold for this dataset.
+    """
+    ws = _ws()
+    name = discovery.conditional_name(table, condition_column, condition_value, target_column, property)
+    if name in {r.name for r in ws.existing}:
+        return {"saved": False, "reason": f"already found by Sentinel's own search ({name})"}
+    t = _judge(table, condition_column, condition_value, target_column, property)
+    ws.log.append({"action": "save_conditional", "name": name, "ok": t.ok, "reason": t.reason, "violations": t.violations})
+    if not t.ok:
+        return {"saved": False, "reason": t.reason}
+    t.rule.rationale = f"{rationale} ({t.rule.rationale})"
+    ws.saved[t.rule.name] = t.rule
+    return {"saved": True, "name": t.rule.name, "violations": t.violations, "rate": round(t.rate, 4)}
+
+
+def save_rule(name: str, table: str, sql: str, description: str, rationale: str) -> dict:
+    """Save a free-form rule that doesn't fit save_conditional_rule. Saving re-tests it.
+
+    A rule whose filter tests ONE column (WHERE course_code NOT SIMILAR TO ...) is like a heuristic: no link
+    between columns can be a coincidence, so the error-tolerance test is the right standard and it is saved as
+    an error. A rule linking several columns can't be compared against chance (the code can't tell which
+    columns to shuffle), so it is saved as an UNVERIFIED WARNING for a person to confirm.
+
+    Args:
+        name: snake_case name, e.g. orders_refund_before_ship_date.
         table: The table the rule is about.
         sql: SELECT returning violating rows, including the table's primary key.
         description: The invariant in plain English.
         rationale: Why this should hold for this dataset.
-        severity: 'error' for definite data errors, 'warn' for suspicious-but-possible.
     """
     ws = _ws()
     name = re.sub(r"[^a-z0-9_]", "_", name.lower())[:80]
     if name in {r.name for r in ws.existing}:
         return {"saved": False, "reason": "a heuristic rule with this name already exists"}
-    rule = Rule(name, table, sql, description, severity if severity in ("error", "warn") else "error", "agent", rationale)
+    col = guard.single_filter_column(sql)
+    rule = (Rule(name, table, sql, description, "error", "agent", f"single-column rule on {col}: {rationale}") if col else
+            Rule(name, table, sql, description, "warn", "agent",
+                 f"unverified (links several columns, not tested against chance): {rationale}"))
     pk = ws.profiles[table].primary_key if table in ws.profiles else None
     t = ws.test(rule, pk)
     ws.log.append({"action": "save", "name": name, "ok": t.ok, "reason": t.reason, "violations": t.violations})
     if not t.ok:
         return {"saved": False, "reason": t.reason}
     ws.saved[name] = rule
-    return {"saved": True, "violations": t.violations, "rate": round(t.rate, 4)}
+    return {"saved": True, "severity": "error (single column)" if col else "warn (unverified: several columns)",
+            "violations": t.violations, "rate": round(t.rate, 4)}
 
 
 def list_saved_rules() -> dict:
@@ -178,10 +259,16 @@ Your job is what pattern search cannot find: rules that depend on what values ME
 Process:
 1. list_tables, then profile_table and sample_rows for each table. Use run_sql to explore hypotheses,
    e.g. GROUP BY a status column and look at null rates or value ranges of other columns per status.
-2. For each candidate invariant, call check_rule. A rule's SQL returns VIOLATING rows and must select
-   the table's primary key column(s) (a key like 'game_id+player_id' means both). Handle NULLs explicitly.
-3. If check_rule shows a high violation rate, the rule is probably wrong for this data: refine or drop it.
-4. save_rule only rules you are confident express a real invariant. Aim for 3-10 high-quality rules.
+2. If a candidate has the form "when column = value, other column is null / not null / = 0 / > 0 / < 0",
+   test it with check_conditional_rule and save it with save_conditional_rule. These are held to the same
+   statistical tests as Sentinel's own discovered rules and saved as errors. ALWAYS prefer this form.
+3. Only for rules that don't fit that form: test with check_rule and save with save_rule. A rule's SQL
+   returns VIOLATING rows and must select the table's primary key column(s) (a key like 'game_id+player_id'
+   means both). Handle NULLs explicitly. A rule checking ONE column is saved as an error; a rule linking
+   several columns is saved as an unverified warning for a person to confirm.
+4. If a check fails, read the reason: too many breaking rows means the rule is wrong for this data; "not much
+   better than chance" means it is a coincidence. Refine or drop it.
+5. Save only rules you are confident express a real invariant. Aim for 3-10 high-quality rules.
 Finish with a short summary of what you saved."""
 
 REVIEWER_INSTRUCTION = """You review data-quality rules written by another agent. Call list_saved_rules.
@@ -195,7 +282,8 @@ def build(model: str | None = None) -> SequentialAgent:
     model = model or config.gemini_model()
     author = Agent(name="rule_author", model=model, instruction=AUTHOR_INSTRUCTION,
                    description="Explores the data and writes tested business-logic rules.",
-                   tools=[list_tables, profile_table, sample_rows, run_sql, check_rule, save_rule, list_saved_rules])
+                   tools=[list_tables, profile_table, sample_rows, run_sql, check_conditional_rule,
+                          save_conditional_rule, check_rule, save_rule, list_saved_rules])
     reviewer = Agent(name="rule_reviewer", model=model, instruction=REVIEWER_INSTRUCTION,
                      description="Removes redundant or risky rules.",
                      tools=[list_saved_rules, check_rule, run_sql, drop_rule])

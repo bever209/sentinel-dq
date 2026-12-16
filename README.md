@@ -19,11 +19,22 @@ Most data-quality tools need someone to hand-write every check. Sentinel uses th
 
 ```
 profile → heuristics → constraint discovery → sentinel_pipeline (ADK SequentialAgent)
- ├─ rule_author    list_tables · profile_table · sample_rows · run_sql · check_rule · save_rule
+ ├─ rule_author    list_tables · profile_table · sample_rows · run_sql · check_conditional_rule ·
+ │                save_conditional_rule · check_rule · save_rule
  └─ rule_reviewer  list_saved_rules · check_rule · run_sql · drop_rule
 ```
 
 **Guardrails.** Agents only reach the data through tools. All SQL passes a `sqlglot` guard: a single read-only `SELECT` over the dataset's own tables, with no file-reading functions and no hidden tables. A rule is saved only if it **parses, runs, returns the table's primary key, and flags no more rows than any rule may**: not significantly more than ε = 10% (the baseline tolerance below). A rule broken by many rows is probably wrong, not the data. Since an agent's number of attempts isn't known in advance, its i-th test uses level 0.05 · 6 / (π² i²); these add up to at most 0.05 because Σ 1/i² = π²/6, so a whole session keeps the 5% family-wise error. (This replaced a fixed 20% cap, which was about 7× looser than any real rule needed: the hand-written reference rules flag 0.4–2.9% of rows even in the dirtiest data.)
+
+**Agent rules face the same tests as discovered ones.** A rule that links columns can be a coincidence, so it should have to beat chance, not just stay under ε. How much an agent rule is tested depends on its shape:
+
+| Agent rule | Example | Tests | Saved as |
+| --- | --- | --- | --- |
+| Conditional, via `save_conditional_rule` | when `status = refunded`, `refund_amount > 0` | all discovery tests: within ε, d ≤ ½ against the other values of the condition column, Chernoff-significant, breaking rows scattered (`discovery.judge_conditional`) | error |
+| Free-form SQL testing **one** column | `WHERE quantity > 10 OR quantity < 1` | within ε, like a heuristic (one column has no link that could be a coincidence) | error |
+| Free-form SQL linking **several** columns, or using joins/subqueries | `WHERE refund_amount > total` | within ε only: the code can't tell which column to shuffle for a chance baseline | unverified warning |
+
+The column count comes from the same `sqlglot` parse the guard uses (`guard.single_filter_column`); anything it can't classify, such as a comparison against a subquery, counts as several columns. A conditional rule Sentinel's own search already found is rejected as a duplicate.
 
 ## Results
 

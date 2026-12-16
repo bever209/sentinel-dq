@@ -50,3 +50,25 @@ def check(sql: str, allowed_tables: set[str]) -> GuardResult:
         if name not in allowed and name not in ctes:
             return GuardResult(False, f"unknown table '{t.name}'; allowed: {', '.join(sorted(allowed))}")
     return GuardResult(True, sql=tree.sql(dialect="duckdb"))
+
+
+def single_filter_column(sql: str) -> str | None:
+    """The one column a rule's filter tests, or None if it tests several or can't be told.
+
+    A rule is "one column" only if it is a plain SELECT ... FROM one table ... WHERE <conditions on one
+    column>: no joins, subqueries, CTEs, GROUP BY/HAVING or set operations, since each of those can bring
+    in other rows or columns (WHERE price > (SELECT avg(price) ...) compares a row to other rows).
+    When in doubt, the answer is None (treat it as multi-column).
+    """
+    try:
+        tree = sqlglot.parse_one(sql, read="duckdb")
+    except sqlglot.errors.ParseError:
+        return None
+    if not isinstance(tree, exp.Select) or tree.args.get("joins") or tree.args.get("group") \
+            or tree.args.get("having") or tree.args.get("with") or len(list(tree.find_all(exp.Table))) != 1:
+        return None
+    where = tree.args.get("where")
+    if where is None or any(isinstance(n, (exp.Select, exp.Subquery)) for n in where.walk()):
+        return None
+    cols = {c.name.lower() for c in where.find_all(exp.Column)}
+    return cols.pop() if len(cols) == 1 else None
