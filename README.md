@@ -12,7 +12,7 @@
 Most data-quality tools need someone to hand-write every check. Sentinel uses three layers, each catching what the one before can't:
 
 1. **Profiler + heuristics (deterministic):** column statistics produce rules for nulls (skipping columns whose emptiness depends on another column), unique keys and natural keys, non-negative values, email and learned formats (phone, zip, codes), placeholders standing in for missing values (`N/A`, `9999`, `1970-01-01`), whole numbers, bounded ranges (percent, rate, age), allowed values, foreign keys (including composite), future dates, stray spaces, duplicate records and extreme outliers.
-2. **Constraint discovery (deterministic):** searches the data for invariants that span columns and tables, including sums of child rows (team totals = sum of player stats): `a ≤ b` orderings, arithmetic identities (`total = quantity × unit_price`, and integer-weighted linear formulas found by least squares), child events that can't precede their parent, attributes copied from a parent row, and two foreign keys that must differ.
+2. **Constraint discovery (deterministic):** searches the data for invariants that span columns and tables, including sums of child rows (team totals = sum of player stats): `a ≤ b` orderings, arithmetic identities (`total = quantity × unit_price`, and integer-weighted linear formulas found by least squares), and, across every foreign key and two-step chain, an exhaustive search over every column pair: equal values (even under different names), timestamp order, a part never exceeding its whole, and child counts. Two foreign keys that must differ are checked too.
 3. **Rule-author agent (Gemini via Google ADK):** explores the tables and writes the rules that depend on what values *mean*, such as what each order status implies about shipping and refunds. It tests every rule against the data before saving it.
 4. **Rule-reviewer agent:** re-reads the saved rules and drops any that are redundant or likely to flag legitimate rows.
 5. **Runner + report:** runs everything, scores each table, and writes a Markdown report. Gemini can add an executive summary.
@@ -143,9 +143,15 @@ extended here with `IS NULL`, pattern membership, arithmetic terms, aggregates o
 | 1 row, arithmetic | `t.C = t.A ⊕ t.B` (⊕ ∈ {+, ×}); `t.C = Σ wᵢ t.Aᵢ` | discovery | all triples; integer weights \|w\| ≤ 5, 3–5 terms, by trimmed least squares | decimal coefficients (a tax rate), ratios, non-linear forms |
 | 1 row, with a constant | conditional: `t.S = v → P(t.Y)`, P ∈ {null, not null, = 0, > 0, < 0} | discovery | every categorical column (≤ 20 values) × value × column × P | conditions on numeric ranges, two-part conditions, `P = (Y ∈ set)` |
 | 2 rows, one table | keys: `t₁.K = t₂.K → t₁ = t₂`; duplicate content | heuristics | primary and composite keys; identifying columns (email, username, phone, code); content duplicates under a surrogate key | functional dependencies `A → B`, and constraints within a group of rows (both teams of one game) |
-| 2 rows, two tables | inclusion `∀c ∃p: c.F = p.K`; `c.t ≥ p.t`; `c.x = p.x` | heuristics, discovery | single-column and composite links; every timestamp pair and same-named column across each link | comparisons between differently named columns across a link |
-| many rows | aggregate: `Σ child.y {=, ≤, ≥} w · parent.y` | discovery | same-named numeric columns across each link; integer w ≤ 5; exact, then one-sided, then within rounding | counts (players per game), averages, differently named columns |
+| 2 rows, two tables | inclusion `∀c ∃p: c.F = p.K`; `c.A = p.B`; `c.t {≤, ≥} p.t`; `c.x {≤, ≥} p.x` | heuristics, discovery (`links.py`) | single-column and composite links **and two-step chains** (order → listing → seller); **every** type-compatible column pair for equality, whatever the names; every timestamp pair for order; same-named numbers for order (a part vs its whole) | order between differently named numbers (tried: only tendencies passed, see below); scaled parts `w · c.x ≤ p.x` |
+| many rows | aggregate: `Σ child.y {=, ≤, ≥} w · parent.y`; `count(children) = parent.y` | discovery (`links.py` for counts and differently named sums) | every numeric pair across each direct link; integer w ≤ 5; exact, then one-sided, then within rounding | averages, min/max over children |
 | any | rules that need outside knowledge | agents | Gemini, every rule re-tested | measured once a Gemini key is available |
+
+**How far "exhaustive" can go across tables.** Every pair of columns across a link is now a candidate, so the search no longer depends on names lining up (`orders.unit_price = listings.price` is found). Each candidate's tests are counted before any is run, so the Bonferroni level is fixed in advance (about 19,000 tests on the NBA tables, still 0 false positives). Two extensions were tried and removed after running on real NBA box scores:
+- **Order between differently named numbers:** among thousands of pairs, tendencies that hold for 98%+ of rows passed the tests (a player's free throws ≤ the team's personal fouls). None was a real rule.
+- **Scaled parts `w · child ≤ parent`:** these found only tendencies too (a player's steals ≤ a third of the team's, false for 1.3% of rows). The one true case, a player's minutes ≤ the game length / 5, can't pass any chance test, because the game length is almost always 240 and shuffling it changes nothing. So "players with more minutes than the game" stays a known miss.
+
+A cross-table rule flags a pair of rows, and either one can be wrong. When the generator corrupts a listing's price, the correct orders pointing to it break `order price = listing price`. Rule results therefore include the parent's key, and the scorer reports those rows as `flagged_via_bad_parent` instead of counting them as false positives.
 
 **Why functional dependencies aren't searched.** An approximate dependency like `player_id → team` holds for about 95% of rows, and the exceptions (traded players) are legitimate. From the data alone that is indistinguishable from a true dependency with 5% bad rows (the same identifiability limit as for nulls), and the sum check already catches the cases that matter (Denver's minutes). The two theoretical limits that shape every class are this **identifiability** limit (a pattern's exceptions can be errors or legitimate, and the data alone can't always tell) and the **½ breakdown point** (if more than half the rows break a pattern, "a rule with mostly bad rows" and "no rule" can't be told apart by any method). Sentinel handles the first with the dependency checks (errors are scattered; legitimate exceptions follow another column) and the second with the `d ≤ ½` test.
 
@@ -211,6 +217,7 @@ sentinel/
   profile.py     SQL column profiling, primary-key inference
   heuristics.py  rule proposals from profiles
   discovery.py   cross-column / cross-table constraint discovery
+  links.py       exhaustive cross-table search (every column pair across every link and chain)
   stats.py       the shared statistics: tolerance test, chance test, rounding units, outlier cutoff
   calibrate.py   chooses the error tolerance by validation on generated data (`sentinel calibrate`)
   pipeline.py    heuristics + discovery under per-run family-wise error control
@@ -223,7 +230,7 @@ sentinel/
   cli.py         `sentinel` command
 agents/sentinel_agent/   `adk web` entry point
 examples/                hand-written reference business rules
-tests/                   39 tests (no network or API key needed)
+tests/                   43 tests (no network or API key needed)
 ```
 
 ## Testing

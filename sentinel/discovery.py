@@ -8,9 +8,9 @@ on clean data:
     order        a <= b      for related numeric columns (shared name stem or both money-like) and timestamps
     arithmetic   c = a + b   and   c = a * b   (checked fast in NumPy over sampled rows, then verified in SQL)
     distinct     a <> b      for two foreign keys into the same parent (e.g. buyer_id vs seller_id)
-  across a foreign key child.f -> parent.pk (single-column or composite)
-    temporal     child.t >= parent.t   (a child event can't precede its parent)
-    equality     child.x = parent.x    (same-named attribute copied from the parent)
+  across a foreign key child.f -> parent.pk (single-column or composite), and two-step chains
+    every column pair, exhaustively (sentinel.links): equality, order (<=, >=), part-of
+                 (w * child <= parent), count of children, and sums over differently named columns
   conditional  S = v implies P(y)   (a cancelled order has no ship date; a win has a positive margin)
     sum          SUM(child.y) = w * parent.y for a small integer w (team points = sum of player points;
                  player plus-minus sums to 5x the team margin), allowing the rounding of the k summed values
@@ -43,7 +43,7 @@ import numpy as np
 
 from sentinel.profile import TableProfile, _q, key_columns
 from sentinel.rules import Rule
-from sentinel import stats
+from sentinel import links, stats
 from sentinel.stats import ERROR_TOLERANCE as EPS, beats_chance, resolution, within_tolerance
 
 SAMPLE_ROWS = 200_000     # NumPy search sample for arithmetic identities
@@ -248,33 +248,6 @@ def discover(con: duckdb.DuckDBPyConnection, profiles: dict[str, TableProfile],
                                   f"{c1} and {c2} are different {p1}", "error", "discovered",
                                   f"different in {1 - rate:.2%} of {n:,} rows"))
 
-    # ---- across foreign keys ----
-    for child, col, parent, ppk in fks:
-        ctp, ptp = profiles[child], profiles[parent]
-        cpk = ctp.primary_key
-        C, P, F, PK = _q(child), _q(parent), _q(col), _q(ppk)
-        join = f"FROM {C} c JOIN {P} p ON c.{F} = p.{PK}"
-        sel_pk = "".join(f"c.{_q(k)}, " for k in key_columns(cpk))
-        for ct in [x.name for x in ctp.columns if x.is_temporal]:
-            for pt in [x.name for x in ptp.columns if x.is_temporal]:
-                n, rate = _violation_rate(con, f"SELECT count(*) {join} WHERE c.{_q(ct)} IS NOT NULL AND p.{_q(pt)} IS NOT NULL",
-                                          f"SELECT count(*) {join} WHERE c.{_q(ct)} < p.{_q(pt)}")
-                if _strong(rate, n, lambda: _chance_rate(con, join, f"c.{_q(ct)}", f"p.{_q(pt)}", "A < B")):
-                    rules.append(Rule(f"{child}_{ct}_after_{parent}_{pt}_via_{col}", child,
-                                      f"SELECT {sel_pk}c.{_q(ct)}, p.{_q(pt)} AS {parent}_{pt} {join} WHERE c.{_q(ct)} < p.{_q(pt)}",
-                                      f"{child}.{ct} is not before {parent}.{pt} (via {col})", "error", "discovered",
-                                      f"holds for {1 - rate:.2%} of {n:,} joined rows"))
-        shared = {x.name for x in ctp.columns} & {x.name for x in ptp.columns} - {col, ppk, cpk}
-        for x in sorted(shared):
-            X = _q(x)
-            n, rate = _violation_rate(con, f"SELECT count(*) {join} WHERE c.{X} IS NOT NULL AND p.{X} IS NOT NULL",
-                                      f"SELECT count(*) {join} WHERE c.{X} <> p.{X}")
-            if _strong(rate, n, lambda: _chance_rate(con, join, f"c.{X}", f"p.{X}", "A <> B")):
-                rules.append(Rule(f"{child}_{x}_matches_{parent}_via_{col}", child,
-                                  f"SELECT {sel_pk}c.{X}, p.{X} AS {parent}_{x} {join} WHERE c.{X} <> p.{X}",
-                                  f"{child}.{x} equals {parent}.{x} (via {col})", "error", "discovered",
-                                  f"matches in {1 - rate:.2%} of {n:,} joined rows"))
-
     # ---- sums over a link: SUM(child.y) = w * parent.y ----
     composite = _composite_links(con, profiles)
     # composite foreign keys: every child key combination must exist in the parent (orphan check)
@@ -287,8 +260,11 @@ def discover(con: duckdb.DuckDBPyConnection, profiles: dict[str, TableProfile],
                           + f" AND NOT EXISTS (SELECT 1 FROM {_q(parent)} p WHERE {on})",
                           f"({', '.join(ccols)}) references {parent}", "error", "discovered",
                           "composite foreign key: (nearly) every combination exists in the parent"))
-    links = [(child, [col], parent, [ppk]) for child, col, parent, ppk in fks] + composite
-    for child, ccols, parent, pcols in links:
+    # every column pair across every link (and two-step chain): equality, order, part-of, count, sum
+    rules += links.discover_links(con, profiles, fks, composite)
+
+    links_ = [(child, [col], parent, [ppk]) for child, col, parent, ppk in fks] + composite
+    for child, ccols, parent, pcols in links_:
         ctp, ptp = profiles[child], profiles[parent]
         shared = [x for x in _numeric_cols(ptp) if x in set(_numeric_cols(ctp)) and x not in ccols + pcols]
         if not shared:
