@@ -7,13 +7,13 @@
 - **Demo with 204 planted errors:** found all of them (single-column, cross-column and conditional) with 0 false positives, using no hand-written rules and no AI.
 - **Real dirty NBA data:** caught the live-feed errors a hand-written checker found (a game logged at 168 minutes, 31 plus-minus mismatches) with 0 false positives.
 - **Real NBA data, zero setup:** inferred keys and rediscovered basketball's scoring rules (`pts = 2*fgm + fg3m + ftm`, `reb = oreb + dreb`) with 0 false positives across 109K rows in about 4 seconds.
-- **Agents with guardrails:** Gemini agents (Google ADK) write business-logic rules, and a rule is saved only if it is valid read-only SQL that returns the primary key and passes the same calibrated error tolerance as every other rule.
+- **Agents with guardrails:** Gemini agents (Google ADK) write business-logic rules, and a rule is saved only if it is valid read-only SQL that returns the primary key and passes the same calibrated error tolerance as every other rule. Agent rules that link columns must also beat chance, exactly like discovered rules; free-form rules across several columns are saved only as unverified warnings.
 
 Most data-quality tools need someone to hand-write every check. Sentinel uses three layers, each catching what the one before can't:
 
 1. **Profiler + heuristics (deterministic):** column statistics produce rules for nulls (skipping columns whose emptiness depends on another column), unique keys and natural keys, non-negative values, email and learned formats (phone, zip, codes), placeholders standing in for missing values (`N/A`, `9999`, `1970-01-01`), whole numbers, bounded ranges (percent, rate, age), allowed values, foreign keys (including composite), future dates, stray spaces, duplicate records and extreme outliers.
 2. **Constraint discovery (deterministic):** searches the data for invariants that span columns and tables, including sums of child rows (team totals = sum of player stats): `a ≤ b` orderings, arithmetic identities (`total = quantity × unit_price`, and integer-weighted linear formulas found by least squares), and, across every foreign key and two-step chain, an exhaustive search over every column pair: equal values (even under different names), timestamp order, a part never exceeding its whole, and child counts. Two foreign keys that must differ are checked too.
-3. **Rule-author agent (Gemini via Google ADK):** explores the tables and writes the rules that depend on what values *mean*, such as what each order status implies about shipping and refunds. It tests every rule against the data before saving it.
+3. **Rule-author agent (Gemini via Google ADK):** explores the tables and writes the rules that depend on what values *mean*, such as what each order status implies about shipping and refunds. It tests every rule against the data before saving it: conditional rules go through a structured tool that applies the full discovery tests, and anything free-form is graded by how many columns it checks (see Guardrails).
 4. **Rule-reviewer agent:** re-reads the saved rules and drops any that are redundant or likely to flag legitimate rows.
 5. **Runner + report:** runs everything, scores each table, and writes a Markdown report. Gemini can add an executive summary.
 
@@ -45,7 +45,7 @@ The column count comes from the same `sqlglot` parse the guard uses (`guard.sing
 | Rule set | Rules | Recall | Single-column (84) | Cross-column/table (84) | Conditional (36) | False-positive rows |
 | --- | --- | --- | --- | --- | --- | --- |
 | Heuristics only | 37 | 41% | **100%** | 0% | 0% | 0 |
-| + constraint discovery | 60 | **100%** | 100% | **100%** | **100%** | 0 |
+| + constraint discovery | 63 | **100%** | 100% | **100%** | **100%** | 0 |
 | + hand-written reference rules | 47 | 100% | 100% | 100% | 100% | 0 |
 | + Gemini agents | not benchmarked yet (needs a Gemini key: `sentinel evaluate --agent`) | | | | | |
 
